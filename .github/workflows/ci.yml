@@ -1,6 +1,9 @@
 name: CI
+# Pushes to main and every pull request. A pull request's branch is not also run as a
+# push, so each change is tested once.
 on:
   push:
+    branches: [main]
   pull_request:
 permissions:
   contents: read

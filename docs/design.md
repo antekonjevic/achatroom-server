@@ -157,7 +157,7 @@ behind them:
 - The host has no swap, so held ciphertext is never paged to disk, and no process leaves
   a core dump.
 - The image is a static Go binary on a distroless base, both base images pinned by
-  digest, built reproducibly: CI builds it twice on every push and fails if the digests
+  digest, built reproducibly: CI builds it twice for every change and fails if the digests
   differ, and anyone can rebuild a release and compare its digest with the published one.
 - The container runs as an unprivileged user with a read-only file system and every
   capability dropped. The only thing it writes is its own TLS certificate.

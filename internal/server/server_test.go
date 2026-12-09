@@ -24,7 +24,12 @@ type env struct {
 
 func start(t *testing.T, cfg Config) *env {
 	t.Helper()
-	hub := relay.New(relay.DefaultConfig(), relay.DefaultLimits(), time.Now, nil)
+	return startWith(t, cfg, relay.DefaultConfig(), relay.DefaultLimits())
+}
+
+func startWith(t *testing.T, cfg Config, hubCfg relay.Config, limits relay.Limits) *env {
+	t.Helper()
+	hub := relay.New(hubCfg, limits, time.Now, nil)
 	srv := httptest.NewServer(New(hub, cfg).Handler())
 	t.Cleanup(srv.Close)
 	return &env{t: t, hub: hub, srv: srv, url: "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1"}
@@ -291,7 +296,13 @@ func TestSlowReaderIsDisconnected(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.SendQueue = 4
 	cfg.WriteTimeout = 200 * time.Millisecond
-	e := start(t, cfg)
+	// With the default DATA rate and inbox limit the relay stops forwarding after about
+	// 2 MiB. Linux socket buffers hold that much, so Ben would never look slow; lift both.
+	hubCfg := relay.DefaultConfig()
+	hubCfg.BufferFrames, hubCfg.BufferBytes = 1<<20, 1<<30
+	limits := relay.DefaultLimits()
+	limits.Rates = nil
+	e := startWith(t, cfg, hubCfg, limits)
 	ana, ben := e.hello(), e.hello()
 	presence, room := frame.Token{1}, frame.Token{2}
 	ben.send(frame.Subscribe{Tokens: []frame.Token{presence}})

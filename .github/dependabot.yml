@@ -1,18 +1,29 @@
 # The workflows pin every action to a commit, and the Dockerfile pins its base images by
-# digest, so nothing updates by itself. Dependabot proposes each update as a pull request.
+# digest, so nothing updates by itself. Dependabot proposes the updates once a month, as
+# one pull request per kind (actions, Go modules, base images). Each replaces a pin with
+# a newer pin and is merged only after review.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
   - package-ecosystem: gomod
     directories:
       - /
       - /spec/reference/go
     schedule:
-      interval: weekly
+      interval: monthly
+    groups:
+      go-modules:
+        patterns: ["*"]
   - package-ecosystem: docker
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    groups:
+      base-images:
+        patterns: ["*"]
