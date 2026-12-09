@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/antekonjevic/achatroom-server/spec/reference/go v0.0.0
-	github.com/coder/websocket v1.8.15
+	github.com/coder/websocket v1.8.16
 	golang.org/x/crypto v0.59.0
 )
 
