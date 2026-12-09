@@ -1,0 +1,167 @@
+# Relay design
+
+The relay matches connections by routing token and forwards opaque ciphertext between two
+phones. It holds everything in RAM, writes no user data to disk and logs nothing about a
+user. This document describes how it does that; the wire format and the cryptography are
+in `spec/protocol.md`, and what the design does and does not protect against is in
+`spec/threat-model.md`. Where this document and the spec disagree, the spec decides.
+
+## 1. Overview
+
+Two phones that paired in person share a secret the relay never sees. From it each derives
+short-lived presence tokens. A phone subscribes to the tokens of its contacts; to start a
+room, one phone sends a Meet addressed to the other's current token. The relay delivers the
+Meet, both phones join a room named by a random room token `R`, and from then on the relay
+forwards their ciphertext in both directions until the room is closed or an hour has
+passed.
+
+The relay therefore sees connections, tokens that change every hour, the timing and
+padded size of ciphertext, and (with push on) push tags. It never sees a key, a name, a
+contact list or a message.
+
+| Package | What it holds |
+|---|---|
+| `cmd/relay` | Configuration from the environment, TLS with its own certificate, the health endpoint, the once-a-second ticker |
+| `internal/server` | One WebSocket per client: HELLO, timeouts, a bounded send queue per socket |
+| `internal/relay` | The Hub: rooms, subscriptions, held ciphertext, notices, push registrations, rate limits. One lock, no I/O |
+| `internal/frame` | The wire format: a strict codec that accepts only canonical frames |
+| `internal/push` | Content-free APNs alerts over a bounded queue |
+
+## 2. Endpoint
+
+- `wss://<host>/v1` is the only public endpoint. TLS 1.3 only, with a certificate the
+  relay obtains itself from Let's Encrypt over TLS-ALPN-01 on port 443, so port 80 stays
+  closed and no proxy stands in front of it.
+- `GET /health` on a separate, local-only port answers `ok` and nothing else.
+- There is no HTTP access log and no request ID, and a client's IP address exists nowhere
+  in memory beyond its live socket. The Go HTTP server's own error log is discarded too,
+  because it would print client addresses.
+
+## 3. State in memory
+
+| Structure | Key | Value | Lifetime |
+|---|---|---|---|
+| Subscriptions | presence token | set of live connections | Until the connection closes or resubscribes |
+| Rooms | `R` | two member slots (connection, push tag, last stored seq, inbox), state, expiry, creation time, the waiting Meet's presence token and `meet_mac` | Until closed or expired |
+| Waiting index | presence token of a waiting Meet | waiting rooms, to deliver MEET_IN to late subscribers | Until joined, closed or 300 s |
+| Member inbox | `R` + member slot | the peer's DATA (seq, ciphertext), in order | Until the member confirms it with RECEIVED, or the room closes or expires (then zeroed) |
+| Pending notices | presence token | one notice (kind, mac, its distinct tokens), filed under each token | 30 days or until delivered |
+| Push registrations | push tag | APNs token, environment, expiry | 30 days or until unregistered |
+| Push rate limit | push tag | time of the last push | 5 minutes |
+| Rate buckets | connection + frame type | tokens left, last refill | Until the connection closes |
+
+Nothing here survives a restart: stopping the process ends every room.
+
+## 4. Limits
+
+| Limit | Value | On breach |
+|---|---|---|
+| Frame size | 64 KB | ERROR 6, close connection |
+| Presence tokens per SUBSCRIBE | 2,000 (1,000 contacts × 2 windows) | ERROR 6, close connection |
+| Tokens per NOTICE | 720 | ERROR 6, close connection |
+| DATA ciphertext | at least 16 bytes | ERROR 6, close connection |
+| DATA seq | from 1; only the member's next seq (last stored + 1) is accepted | seq 0: ERROR 6, close connection; a repeat: STORED (last), dropped; a gap: ERROR 5 with `R` |
+| APNs device token | up to 100 bytes | ERROR 6, close connection |
+| HELLO | first frame, within 10 s, version 1 | ERROR 6 or ERROR 1, close connection |
+| Open rooms per connection | 50 | ERROR 4 |
+| DATA per connection | 20 per second | ERROR 4, frame dropped (ciphertext zeroed), connection stays open |
+| RECEIVED per connection | 20 per second | ERROR 4 with `R`, frame dropped |
+| MEET, JOIN, CLOSE per connection | 30 per minute each | ERROR 4 |
+| NOTICE, SUBSCRIBE per connection | 10 per minute each | ERROR 4 |
+| PUSH_REGISTER, PUSH_UNREGISTER per connection | 2,000 per hour each | ERROR 4 |
+| PING per connection | 10 per 10 s | ERROR 4 |
+| Forget notices stored on the relay | 5,000 | ERROR 4 |
+| Push registrations stored on the relay | 1,000,000 | ERROR 4 |
+| Pushes per push tag | 1 per 5 minutes | later pushes skipped |
+| Held DATA per member (stored, not yet confirmed) | 500 frames or 2 MB | ERROR 5 with `R` to the sender, frame dropped; the sender keeps it and resends later |
+| Room lifetime | 3,600 s from creation | ROOM_STATE closed |
+| Waiting timeout | 300 s | ROOM_STATE closed |
+| Reconnect grace | 10 s | ROOM_STATE peer paused |
+| Idle connection | 60 s without a frame (PING keeps it open) | Close socket |
+| Slow reader | 1,024 frames queued, or a write blocked for 10 s | Close socket |
+
+Rate limits are token buckets per connection and frame type. The two global caps (notices
+and push registrations) bound the memory that outlives a connection.
+
+## 5. Behaviour
+
+- HELLO must be the first frame; an unknown version gets ERROR 1 and the socket closes. A
+  text message, a frame that does not parse exactly, a relay frame from a client or a
+  second HELLO gets ERROR 6 and the socket closes.
+- MEET for an unknown `R` creates the room with the sender as member 1 and stores its push
+  tag and the Meet itself. The same MEET again (same presence token, `R` and `meet_mac`)
+  rebinds a reconnecting initiator and may update its push tag; any other MEET for an
+  existing `R` is ignored.
+- SUBSCRIBE replaces the connection's token set, then delivers stored Forget notices and
+  MEET_IN for rooms still waiting on those tokens.
+- JOIN for a waiting room adds member 2 and moves it to open. JOIN for an open or paused
+  room rebinds the joiner after a reconnect; it never takes member 1's place. A MEET or
+  JOIN from a new socket takes that member's place over at once; the old socket's later
+  DATA gets ERROR 2 with `R`. A socket that tries to hold both places gets ERROR 3. A
+  repeated MEET or JOIN on an already bound socket gets ROOM_STATE only.
+- On every rebind the relay sends that member STORED (if it holds anything from it), then
+  every DATA_IN it has not confirmed, in order, then ROOM_STATE to both members.
+- DATA must carry the sender's next seq. The relay stores it, answers STORED, and sends it
+  as DATA_IN to an online peer, or pushes a paused peer (either side) at most once per 5
+  minutes. It holds each DATA until the peer confirms it with RECEIVED (cumulative), then
+  zeroes it. A repeated seq gets STORED (last) and is dropped; a gap or a full inbox gets
+  ERROR 5 with `R`. DATA from a non-member or into a waiting room gets ERROR 2 with `R`;
+  RECEIVED from a non-member is ignored.
+- CLOSE from anyone who knows `R` closes the room; this is also how a Meet is declined.
+- NOTICE is delivered at once if anyone is subscribed to one of its tokens; otherwise it
+  is stored once under each distinct token.
+- A ticker every second closes expired and timed-out rooms, pauses members gone for 10 s,
+  and drops expired notices, registrations and push rate-limit entries. Notices are kept
+  in arrival order, so a tick looks only at the ones that are due, however many are
+  stored.
+- Held DATA and refused ciphertext are byte slices overwritten with zeros before release;
+  the WebSocket layer zeroes each frame after writing it.
+
+## 6. Push
+
+Push is optional, for the relay's operator and for each user.
+
+- A phone with push on registers a push tag per contact (PUSH_REGISTER: tag, APNs device
+  token, environment). The tag is derived from the pairing secret, so the relay cannot
+  tell whose it is. Registrations expire after 30 days.
+- MEET carries the recipient's push tag and the initiator's own; JOIN carries the joiner's
+  own (zeros with push off). So the relay knows whom to notify for a new Meet, and can
+  push either member when DATA waits for them. A reconnecting MEET or JOIN may bring a new
+  tag; zeros keep the stored one.
+- The alert has a fixed text, no name, no content and no badge count, and is sent at most
+  once per 5 minutes per push tag. Alerts go through a bounded queue, so push never slows
+  the relay; when the queue is full an alert is dropped and counted.
+- The cost: a push tag is stable, so the relay can tell that the same device is notified
+  repeatedly, and because each MEET carries both tags of a pair, it can link the two.
+  Users are told this before they turn push on.
+- The relay needs an APNs key (`.p8`) with its key ID, the team ID and the app's bundle
+  identifier: all four or none. Without them it runs with push off, and a partial setup
+  refuses to start. Apple accepts pushes for an app only from that app's publisher, so a
+  relay can push only to an app whose key its operator holds.
+
+## 7. Logging and monitoring
+
+- Logged: process start and stop, the version, one line of aggregate counters every 60 s
+  (open connections, open rooms, bytes forwarded, pushes sent, failed and dropped), and
+  errors without any token, `R` or address.
+- Never logged: IP addresses, tokens, `R` values, push tokens, per-connection timestamps,
+  user agents.
+- Monitoring is an uptime check on `/health` from the host itself plus the aggregate
+  counters. No APM or tracing agents.
+
+## 8. Deployment
+
+`docs/deploy.md` has the steps; `scripts/install.sh` carries them out. The design points
+behind them:
+
+- The host has no swap, so held ciphertext is never paged to disk, and no process leaves
+  a core dump.
+- The image is a static Go binary on a distroless base, both base images pinned by
+  digest, built reproducibly: CI builds it twice on every push and fails if the digests
+  differ, and anyone can rebuild a release and compare its digest with the published one.
+- The container runs as an unprivileged user with a read-only file system and every
+  capability dropped. The only thing it writes is its own TLS certificate.
+- Only port 443 is open to the world. No proxy, load balancer or CDN stands in front,
+  because it would see client addresses.
+- A restart ends every open room, so upgrades happen at quiet hours and protocol changes
+  are announced in the release notes first.

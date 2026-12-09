@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+/relay
+.DS_Store
+*.p8
+.env

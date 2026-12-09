@@ -1,0 +1,10 @@
+# Only what the relay is built from enters the build context.
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/
+!spec/reference/go/go.mod
+!spec/reference/go/go.sum
+**/*_test.go
+internal/e2e/
