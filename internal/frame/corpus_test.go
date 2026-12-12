@@ -43,7 +43,7 @@ func TestWriteCorpus(t *testing.T) {
 	}
 	gen := func() Frame {
 		seq := func() uint64 { return []uint64{0, 1, 2, rng.Uint64()}[rng.IntN(4)] }
-		switch rng.IntN(18) {
+		switch rng.IntN(19) {
 		case 0:
 			return Hello{Version: uint16(rng.IntN(4))}
 		case 1:
@@ -78,6 +78,8 @@ func TestWriteCorpus(t *testing.T) {
 			return Received{Room: tok(), Seq: seq()}
 		case 16:
 			return Stored{Room: tok(), Seq: seq()}
+		case 17:
+			return MeetEndedIn{tok(), tok(), tok()}
 		default:
 			return Pong{}
 		}

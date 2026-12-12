@@ -74,6 +74,9 @@ def main() -> None:
         if isinstance(e, SystemExit):
             raise
 
+    # a Meet goes to the next window, early or late in the hour
+    assert a.meet_window(now) == a.meet_window(w * 3600) == a.meet_window(w * 3600 + 3599) == w + 1
+
     # directional tokens must differ between the two contacts
     assert a.presence_token(keys, ana_pk, w) != a.presence_token(keys, ben_pk, w)
     assert a.push_tag(keys, ana_pk) != a.push_tag(keys, ben_pk)
@@ -120,6 +123,7 @@ def main() -> None:
             "subscribe_ben": h(a.frame_subscribe([a.presence_token(keys, ben_pk, w), a.presence_token(keys, ben_pk, w + 1)])),
             "meet_ana_to_ben": h(a.frame_meet(a.presence_token(keys, ben_pk, w), room_token, a.meet_mac(keys, room_token), a.push_tag(keys, ben_pk), a.push_tag(keys, ana_pk))),
             "meet_in": h(a.frame_meet_in(a.presence_token(keys, ben_pk, w), room_token, a.meet_mac(keys, room_token))),
+            "meet_ended_in": h(a.frame_meet_ended_in(a.presence_token(keys, ben_pk, w), room_token, a.meet_mac(keys, room_token))),
             "join_ben_push_on": h(a.frame_join(room_token, a.push_tag(keys, ben_pk))),
             "join_push_off": h(a.frame_join(room_token)),
             # Handshake messages 1 and 2 are each side's DATA 1; the first transport message is DATA 2.

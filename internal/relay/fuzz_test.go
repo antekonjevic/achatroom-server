@@ -42,6 +42,9 @@ func FuzzHub(f *testing.F) {
 	f.Add([]byte{0, 0, 0, 1, 3, 0, 1, 2, 3, 0, 2, 1, 1, 4, 1, 2, 0, 5, 0, 2, 7, 5, 1, 2, 3, 1, 0, 9, 1, 0, 0, 3, 2, 1, 2, 3, 6, 1, 2})
 	f.Add([]byte{0, 0, 7, 0, 1, 2, 0, 1, 2, 1, 9, 4, 8, 0, 1, 1, 8, 0, 2, 0, 10, 0})
 	f.Add([]byte{0, 0, 3, 0, 0, 0, 0, 0, 3, 0, 0, 1, 0, 0, 3, 0, 0, 2, 0, 0, 9, 3, 9, 3})
+	// meet, the initiator closes (kept as ended), subscribe, the invited phone drops it,
+	// the same meet again, timeout (kept again, told to the subscriber), expiry.
+	f.Add([]byte{0, 7, 0, 7, 3, 0, 1, 2, 3, 0, 0, 6, 0, 2, 2, 1, 1, 1, 6, 1, 2, 3, 0, 1, 2, 3, 0, 0, 9, 2, 9, 3, 9, 3})
 
 	f.Fuzz(func(t *testing.T, ops []byte) {
 		now := time.Unix(1_795_000_000, 0)
@@ -52,6 +55,7 @@ func FuzzHub(f *testing.F) {
 		limits := DefaultLimits()
 		limits.MaxNotices = 3
 		limits.MaxRegistrations = 2
+		limits.MaxEndedMeets = 3
 		h := New(cfg, limits, func() time.Time { return now }, nopPusher{})
 
 		var conns []*Conn
@@ -263,5 +267,41 @@ func checkHub(t *testing.T, h *Hub) {
 	}
 	if len(h.pushRegs) > h.limits.MaxRegistrations {
 		t.Fatalf("%d push registrations", len(h.pushRegs))
+	}
+	// An ended Meet is filed once by R, once under its token and once in the order of
+	// ending, and its R is no longer a room.
+	if len(h.ended) != h.endedAge.Len() || len(h.ended) > h.limits.MaxEndedMeets {
+		t.Fatalf("%d ended Meets stored, %d in the order of ending", len(h.ended), h.endedAge.Len())
+	}
+	for id, e := range h.ended {
+		if e.room != id || h.rooms[id] != nil {
+			t.Fatalf("ended Meet %x misfiled, or its room still exists", id[:1])
+		}
+		if _, ok := h.endedAt[e.presence][e]; !ok {
+			t.Fatal("ended Meet missing under its token")
+		}
+		if e.age == nil || e.age.Value.(*endedMeet) != e {
+			t.Fatal("ended Meet missing from the order of ending")
+		}
+	}
+	filed := 0
+	for presence, set := range h.endedAt {
+		if len(set) == 0 {
+			t.Fatal("empty ended set kept")
+		}
+		for e := range set {
+			if h.ended[e.room] != e || e.presence != presence {
+				t.Fatal("token index points at an ended Meet that is gone")
+			}
+			filed++
+		}
+	}
+	if filed != len(h.ended) {
+		t.Fatalf("%d ended Meets under tokens, %d stored", filed, len(h.ended))
+	}
+	for _, count := range h.pushes {
+		if count.n < 1 || count.n > h.cfg.PushesPerWindow {
+			t.Fatalf("push count %d", count.n)
+		}
 	}
 }

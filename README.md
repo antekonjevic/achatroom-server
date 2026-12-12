@@ -17,7 +17,7 @@ points the app at a relay you run yourself is planned.
 | `spec/` | The ACR1 protocol (canonical), threat model, emoji list, test vectors, and two reference implementations (Python, Go) |
 | `cmd/relay/` | The relay: a Go WebSocket server that forwards ciphertext and keeps everything in RAM |
 | `internal/frame/` | The relay wire format: a strict, canonical frame codec |
-| `internal/relay/` | Rooms, subscriptions, delivery of DATA until the receiver confirms it, Forget notices, push registrations, rate limits |
+| `internal/relay/` | Rooms, subscriptions, delivery of DATA until the receiver confirms it, Meets that ended unanswered, Forget notices, push registrations, rate limits |
 | `internal/server/` | WebSocket handling: HELLO, timeouts, per-socket send queues |
 | `internal/push/` | Content-free APNs alerts with token authentication |
 | `internal/e2e/` | Whole rooms over real sockets, both phones played by the Go reference |

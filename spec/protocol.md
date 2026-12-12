@@ -11,7 +11,9 @@ salt and 32-byte output. `HMAC(k, m)` is HMAC-SHA256.
 ## 1. Goals
 
 1. Only the two paired people can read a room.
-2. Nothing persists after a room closes: no history on phones, nothing on the relay.
+2. Nothing persists after a room closes: no history on phones, nothing on the relay. The
+   one exception is a Meet nobody answered: the relay remembers for up to two hours that
+   it ended, so the invited phone can be told (section 4).
 3. Contacts can only be created by meeting in person.
 
 Non-goals: protecting against the other participant, a compromised phone, or traffic
@@ -77,18 +79,34 @@ cannot link them by watching subscriptions.
 - Push tag (optional push): `T(pk_r) = HMAC(K_tok, "push" ‖ pk_r)`. A client with push on
   registers `T(own_pk)` for every contact.
 - Meet: the initiator picks a random R and sends MEET to `P(peer_pk, w_meet)`, where
-  `w_meet = floor((unix_seconds + 300) / 3600)` is the window in force when the Meet's
-  300 s wait ends. Whenever the peer connects during the wait, `w_meet` is its current or
-  next window, so it is subscribed to it, even across an hour boundary. MEET carries
-  `meet_mac = HMAC(K_note, "meet" ‖ R)`, the peer's push tag `T(peer_pk)` and the
-  initiator's own push tag `T(own_pk)` (32 zero bytes with push off).
+  `w_meet = floor(unix_seconds / 3600) + 1` is the next window. A phone subscribes to its
+  current and next window, so the peer is subscribed to `w_meet` from the moment the Meet
+  is sent until that window ends, one to two hours later: throughout the Meet's 300 s
+  wait, across an hour boundary, and long enough afterwards to learn of a Meet it missed
+  (below). MEET carries `meet_mac = HMAC(K_note, "meet" ‖ R)`, the peer's push tag
+  `T(peer_pk)` and the initiator's own push tag `T(own_pk)` (32 zero bytes with push off).
 - The relay forwards MEET_IN to the token's subscribers. It keeps the Meet while the room
   waits and sends MEET_IN to any phone that subscribes to the token in that time, so a
   phone woken by a push finds it. If nobody is subscribed when the Meet arrives and the
   peer's tag is registered, it sends a push. The receiver drops MEET_IN with an invalid
   MAC silently, and ignores MEET_IN for a room token it already knows.
+- Ended Meet: when a waiting room ends because the initiator sent CLOSE or its 300 s ran
+  out, the relay keeps the Meet (presence token, R, `meet_mac`) until 7,200 s after the
+  MEET arrived, by when its window has ended. It sends MEET_ENDED_IN to the token's
+  subscribers at that moment, and to every phone that subscribes to the token while it
+  keeps the Meet. Nothing is kept when the invited phone declined (section 8) or the room
+  opened. The receiver checks `meet_mac` as for MEET_IN and drops an invalid one
+  silently. It ends the invitation if it shows one, and shows that the contact wanted to
+  meet, until the Meet's window ends; it keeps this in memory only. A phone that answered,
+  declined or replaced that Meet itself shows nothing. CLOSE for R from a socket
+  subscribed to the Meet's token makes the relay drop the ended Meet: the invited phone
+  sends it when its user dismisses the entry or invites the contact back, when a room
+  with the contact opens, and for an ended Meet it shows nothing for. The relay sends no
+  push for an ended Meet, and the initiator is told nothing about any of this.
 - Join carries the joiner's own push tag (or 32 zero bytes with push off). With the
-  initiator's tag from MEET, the relay can push either member when DATA waits for them.
+  initiator's tag from MEET, the relay can push either member when DATA waits for them. It
+  pushes a member once while that member's socket is away; the next push for the room can
+  follow only after the member has bound to the room again.
 - Forget notice: `forget_mac = HMAC(K_note, "forget" ‖ peer_pk)`, sent as NOTICE kind 1
   together with the peer's presence tokens for the next 720 windows (30 days), each listed
   once. The relay stores it once under each distinct token and delivers it once, to the
@@ -154,6 +172,7 @@ One WebSocket binary message per frame. `var(x)` = 4-byte length ‖ x.
 | ERROR | 0x85 | code(2) ‖ R(32, zeros when the error is not about a room) |
 | PONG | 0x86 | empty |
 | STORED | 0x87 | R(32) ‖ seq(8) |
+| MEET_ENDED_IN | 0x88 | presence(32) ‖ R(32) ‖ meet_mac(32) |
 
 States: 1 waiting, 2 open, 3 peer paused, 4 closed.
 Errors: 1 update required, 2 room unknown (or this socket holds no place in it), 3 room full
@@ -182,7 +201,8 @@ keeps it open. A phone that cannot keep up with its frames is disconnected.
 | Frames per socket: DATA 20/s; RECEIVED 20/s; MEET, JOIN, CLOSE 30/min; NOTICE, SUBSCRIBE 10/min; PUSH_REGISTER and PUSH_UNREGISTER 2,000/h; PING 10 per 10 s | token buckets | ERROR 4; the frame is dropped, the socket stays open |
 | Forget notices stored on the relay | 5,000 | ERROR 4 |
 | Push registrations stored on the relay | 1,000,000 | ERROR 4 |
-| Pushes per push tag | 1 per 5 min | later pushes are skipped |
+| Ended Meets stored on the relay | 100,000 | the Meet ends without being kept |
+| Pushes per push tag | 60 in an hour that starts with the first of them | later pushes are skipped; the Meet or DATA is delivered all the same, and its sender is told nothing |
 
 Rates are counted per socket, never per IP address; the relay keeps no address table.
 
@@ -193,7 +213,8 @@ Rates are counted per socket, never per IP address; the relay keeps no address t
 | — | MEET for a new R | Waiting; relay sets `expires_at = now + 3600` |
 | Waiting | a phone subscribes to the Meet's token | Waiting; it receives MEET_IN |
 | Waiting | JOIN within 300 s | Open; initiator starts the handshake |
-| Waiting | 300 s pass, CLOSE, or decline | Closed |
+| Waiting | 300 s pass, or CLOSE from the initiator | Closed; the relay keeps the Meet as ended (section 4) |
+| Waiting | decline | Closed |
 | Open | member socket gone for 10 s | Paused; DATA for that member waits at the relay |
 | Paused | member reconnects (below) | Open; what waited is delivered in order |
 | Any | CLOSE, inner LEAVE, expiry, panic wipe, Forget | Closed; relay deletes the room and all DATA it holds |
@@ -231,11 +252,19 @@ ROOM_STATE to both members. A repeated MEET or JOIN on a socket that is already 
 ROOM_STATE only.
 
 CLOSE from anyone who knows R closes the room; this is also how an invitation is declined.
+The relay takes a CLOSE for a waiting room as a decline when its socket is subscribed to
+the Meet's token, and as the initiator's otherwise: only a phone the Meet was addressed to
+subscribes to that token. CLOSE for an R the relay holds only as an ended Meet drops it
+when the socket is subscribed to that Meet's token, and is ignored otherwise, so the
+initiator's late CLOSE for a room that timed out changes nothing (section 4). The same MEET
+sent again for an ended R makes it a waiting room again.
 
 Both at once: a phone with a waiting Meet to a contact that receives a valid MEET_IN from
 the same contact keeps the room whose R is smaller (compared byte by byte). If the
 incoming R is smaller, it closes its own room and joins the incoming one; otherwise it
 ignores the incoming Meet, and the other phone, applying the same rule, joins its room.
+The room that gave way ends as the initiator's CLOSE, so the relay keeps its Meet as
+ended; the phone that ignored that Meet treats it as one it answered.
 
 Phones count down from `seconds_remaining` and close locally at zero even when offline.
 A phone that was killed during a room finds the stored R on next launch and sends CLOSE.
@@ -255,6 +284,10 @@ reconnecting joiner can land in the new waiting room the initiator's MEET just m
 - That two connections share a room, its duration, and coarse message sizes
   (256-byte buckets), and when each message reached the other phone (RECEIVED). The
   relay sees most of this anyway, since it writes DATA_IN to the receiver's socket.
+- A Meet nobody answered: its presence token, R and `meet_mac` stay in the relay's memory
+  for up to 7,200 s after it was sent, and the relay sees when a phone subscribed to that
+  token is told of it and when a phone drops it. So the relay can link the Meet to the
+  invited phone's connection up to two hours later; a live Meet links them within 300 s.
 - With push enabled, a stable push tag per contact, which lets the relay recognise the same
   device being notified over time. Each MEET carries both push tags of the pair, so the
   relay can link the two (it could already infer this from rooms they share).
@@ -279,7 +312,8 @@ Nothing has shipped, so the protocol version stays 1.
 
 1. MEET carries the initiator's own push tag (frame now 161 bytes), so the initiator can
    be pushed when DATA waits for them.
-2. Meets are addressed to `w_meet` (section 4), closing a gap at hour boundaries.
+2. Meets are addressed to `w_meet`, the next window (section 4). This closes a gap at hour
+   boundaries and keeps an ended Meet deliverable for at least 55 minutes after its wait.
 3. The initiator reconnects by resending its MEET; JOIN is only ever the joiner (section 8).
 4. The relay keeps a waiting room's Meet and delivers it to later subscribers.
 5. NOTICE tokens are listed once and filed once per distinct token.
@@ -296,3 +330,11 @@ Nothing has shipped, so the protocol version stays 1.
 9. ERROR names the room it is about.
 10. Two Meets sent at once end in one room: both phones keep the smaller R (section 8).
 11. A changed `expires_at` for an open room also means the relay restarted (section 8).
+12. A Meet that ends unanswered is kept for up to two hours as an ended Meet and reported
+    with MEET_ENDED_IN (new), so that a phone woken by a push for it, or showing its
+    invitation, learns that it ended (sections 4 and 8). Before, the invited phone was
+    told nothing and found nothing. A phone built before this change does not know frame
+    0x88 and takes it as a broken relay, so phones are updated before the relay.
+13. Pushes follow requests: one per Meet and one per absence of a room member, at most
+    60 an hour per push tag (section 7.1). Before, one per 5 minutes per push tag, which
+    dropped the alert for a second Meet.

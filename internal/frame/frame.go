@@ -33,6 +33,7 @@ const (
 	CodeError          byte = 0x85
 	CodePong           byte = 0x86
 	CodeStored         byte = 0x87
+	CodeMeetEndedIn    byte = 0x88
 )
 
 // Limits (spec 7; docs/design.md, section 4).
@@ -179,6 +180,14 @@ type (
 		Room Token
 		Seq  uint64
 	}
+
+	// MeetEndedIn tells a phone that a Meet addressed to one of its presence tokens
+	// ended before anyone answered it (spec 4).
+	MeetEndedIn struct {
+		Presence Token
+		Room     Token
+		MAC      Token
+	}
 )
 
 func (Hello) Code() byte          { return CodeHello }
@@ -199,6 +208,7 @@ func (NoticeIn) Code() byte       { return CodeNoticeIn }
 func (Error) Code() byte          { return CodeError }
 func (Pong) Code() byte           { return CodePong }
 func (Stored) Code() byte         { return CodeStored }
+func (MeetEndedIn) Code() byte    { return CodeMeetEndedIn }
 
 // ------------------------------------------------------------------ encoding
 
@@ -256,6 +266,9 @@ func (f NoticeIn) Encode() []byte {
 func (f Error) Encode() []byte  { return start(CodeError, 35).u16(f.Value).token(f.Room) }
 func (Pong) Encode() []byte     { return []byte{CodePong} }
 func (f Stored) Encode() []byte { return start(CodeStored, 41).token(f.Room).u64(f.Seq) }
+func (f MeetEndedIn) Encode() []byte {
+	return start(CodeMeetEndedIn, 97).token(f.Presence).token(f.Room).token(f.MAC)
+}
 
 // ------------------------------------------------------------------ decoding
 
@@ -406,6 +419,8 @@ func Parse(b []byte) (Frame, error) {
 		x := Stored{Room: r.token(), Seq: r.u64()}
 		ok = x.Seq > 0
 		f = x
+	case CodeMeetEndedIn:
+		f = MeetEndedIn{Presence: r.token(), Room: r.token(), MAC: r.token()}
 	default:
 		return nil, ErrInvalid
 	}

@@ -18,6 +18,7 @@ type Limits struct {
 	Rates            map[byte]Rate // by client frame code; codes without an entry are unlimited
 	MaxNotices       int           // Forget notices stored on the relay at once
 	MaxRegistrations int           // push registrations stored at once
+	MaxEndedMeets    int           // Meets nobody answered, kept as ended at once
 }
 
 func DefaultLimits() Limits {
@@ -36,6 +37,7 @@ func DefaultLimits() Limits {
 		},
 		MaxNotices:       5000,
 		MaxRegistrations: 1_000_000,
+		MaxEndedMeets:    100_000,
 	}
 }
 

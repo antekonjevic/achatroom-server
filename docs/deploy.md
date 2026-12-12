@@ -97,7 +97,7 @@ swapoff -a && sed -i '/\sswap\s/d' /etc/fstab
 # No core dumps from any process. (On Ubuntu also: systemctl mask --now apport.service,
 # which otherwise resets core_pattern.)
 printf 'kernel.core_pattern=|/bin/false\nfs.suid_dumpable=0\n' > /etc/sysctl.d/99-no-core.conf && sysctl --system
-echo '* hard core 0' > /etc/security/limits.d/no-core.conf
+printf '*    hard core 0\nroot hard core 0\n' > /etc/security/limits.d/99-no-core.conf
 ```
 
 And the container it starts, as one command. Use the digest from the release, never a

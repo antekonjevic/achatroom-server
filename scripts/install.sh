@@ -278,9 +278,12 @@ kernel.core_pattern=|/bin/false
 fs.suid_dumpable=0
 EOF
 	sysctl -q -p /etc/sysctl.d/99-achatroom-no-core.conf
+	# root needs its own line: a line naming root wins over "*", and systemd's
+	# 10-coredump-debian.conf gives root an unlimited hard limit.
 	cat >/etc/security/limits.d/99-achatroom-no-core.conf <<'EOF'
 # Written by the A Chat Room relay's install.sh.
-* hard core 0
+*    hard core 0
+root hard core 0
 EOF
 
 	say "Turning automatic security updates on"
@@ -476,9 +479,10 @@ start_relay() {
 # Phones arrive over IPv4 and IPv6, so each family the name resolves to is tried.
 verify_tls() {
 	say "Waiting for the certificate from Let's Encrypt"
-	local family err="" deadline=$((SECONDS + 120))
+	local family err="" deadline=$((SECONDS + 120)) checked=0
 	for family in 4 6; do
 		[ -n "$(resolve "$family" "$DOMAIN")" ] || continue
+		checked=1
 		until err=$(curl -sS "-$family" -m 15 --tlsv1.3 -o /dev/null "https://$DOMAIN/v1" 2>&1); do
 			if [ "$SECONDS" -ge "$deadline" ]; then
 				show_logs
@@ -495,6 +499,8 @@ verify_tls() {
 		done
 		note "wss://$DOMAIN/v1 answers over IPv$family with a valid certificate"
 	done
+	[ "$checked" = 1 ] || die "$DOMAIN does not resolve from this server, so its certificate was not checked." \
+		"The relay is running. Once DNS points at it, check with: curl -v https://$DOMAIN/v1"
 }
 
 summary() {

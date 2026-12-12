@@ -128,12 +128,17 @@ def hour_window(unix_seconds: int) -> int:
 MEET_WAIT = 300   # seconds a Meet waits on the relay
 
 
-def meet_window(unix_seconds: int) -> int:
-    """The window a Meet is addressed to: the one in force when the Meet's wait ends.
+ENDED_MEET_LIFETIME = 7200   # seconds from MEET that the relay keeps an ended Meet
 
-    Every phone subscribes to its current and next window, so whenever the recipient
-    connects during the wait, this window is one of the two it subscribes to."""
-    return (unix_seconds + MEET_WAIT) // 3600
+
+def meet_window(unix_seconds: int) -> int:
+    """The window a Meet is addressed to: the next one.
+
+    Every phone subscribes to its current and next window, so the recipient is
+    subscribed to this window from the moment the Meet is sent until the window ends,
+    one to two hours later: throughout the wait, and long enough afterwards to be told
+    of a Meet it missed (MEET_ENDED_IN)."""
+    return unix_seconds // 3600 + 1
 
 
 NOTICE_WINDOWS = 720   # 30 days of hourly windows
@@ -332,7 +337,7 @@ class Handshake:
 # --------------------------------------------------------- relay wire frames
 
 HELLO, SUBSCRIBE, MEET, JOIN, DATA, CLOSE, NOTICE, PUSH_REGISTER, PUSH_UNREGISTER, PING, RECEIVED = range(0x01, 0x0C)
-MEET_IN, ROOM_STATE, DATA_IN, NOTICE_IN, ERROR, PONG, STORED = range(0x81, 0x88)
+MEET_IN, ROOM_STATE, DATA_IN, NOTICE_IN, ERROR, PONG, STORED, MEET_ENDED_IN = range(0x81, 0x89)
 
 
 def var(data: bytes) -> bytes:
@@ -354,6 +359,11 @@ def frame_meet(presence: bytes, room_token: bytes, mac: bytes,
 
 def frame_meet_in(presence: bytes, room_token: bytes, mac: bytes) -> bytes:
     return bytes([MEET_IN]) + presence + room_token + mac
+
+
+def frame_meet_ended_in(presence: bytes, room_token: bytes, mac: bytes) -> bytes:
+    """MEET_ENDED_IN: a Meet to this token ended unanswered (section 4)."""
+    return bytes([MEET_ENDED_IN]) + presence + room_token + mac
 
 
 def frame_join(room_token: bytes, own_push_tag: bytes = bytes(32)) -> bytes:

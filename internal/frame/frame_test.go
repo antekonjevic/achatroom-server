@@ -67,6 +67,7 @@ func TestFrameVectors(t *testing.T) {
 		"subscribe_ben":         Subscribe{Tokens: []Token{presence, tok(t, d["presence_to_ben_w_plus_1"])}},
 		"meet_ana_to_ben":       Meet{Presence: presence, Room: room, MAC: mac, RecipientPushTag: push, OwnPushTag: tok(t, d["push_tag_ana"])},
 		"meet_in":               MeetIn{Presence: presence, Room: room, MAC: mac},
+		"meet_ended_in":         MeetEndedIn{Presence: presence, Room: room, MAC: mac},
 		"join_ben_push_on":      Join{Room: room, OwnPushTag: push},
 		"join_push_off":         Join{Room: room, OwnPushTag: Zero},
 		"data":                  Data{Room: room, Seq: 2, Ciphertext: unhex(t, v.Transport[0]["ciphertext"].(string))},
@@ -114,8 +115,8 @@ func TestFrameVectors(t *testing.T) {
 	if got := ni.(NoticeIn); got.Presence != notice.Tokens[2] || got.MAC != forget || got.Kind != NoticeForget {
 		t.Fatalf("notice_in fields: %+v", got)
 	}
-	if len(v.Frames) != 17 {
-		t.Fatalf("expected 17 frame vectors, have %d", len(v.Frames))
+	if len(v.Frames) != 18 {
+		t.Fatalf("expected 18 frame vectors, have %d", len(v.Frames))
 	}
 }
 
@@ -269,7 +270,7 @@ func TestEveryFrameTypeRoundTrips(t *testing.T) {
 		PushRegister{Tag: t1, Environment: EnvSandbox, APNsToken: []byte{1, 2}}, PushUnregister{Tag: t1}, Ping{},
 		MeetIn{t1, t2, t3}, RoomState{Room: t1, State: StateClosed, ExpiresAt: 7, SecondsRemaining: 0},
 		DataIn{Room: t1, Seq: 3, Ciphertext: make([]byte, 16)}, NoticeIn{Presence: t1, Kind: NoticeForget, MAC: t2},
-		Error{Value: ErrRateLimited, Room: t2}, Pong{}, Stored{Room: t1, Seq: 2},
+		Error{Value: ErrRateLimited, Room: t2}, Pong{}, Stored{Room: t1, Seq: 2}, MeetEndedIn{t1, t2, t3},
 	}
 	seen := map[byte]bool{}
 	for _, f := range all {
@@ -290,7 +291,7 @@ func TestEveryFrameTypeRoundTrips(t *testing.T) {
 		}
 		seen[f.Code()] = true
 	}
-	if len(seen) != 18 {
-		t.Errorf("covered %d frame codes, want 18", len(seen))
+	if len(seen) != 19 {
+		t.Errorf("covered %d frame codes, want 19", len(seen))
 	}
 }

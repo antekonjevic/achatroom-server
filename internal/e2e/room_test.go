@@ -330,7 +330,7 @@ func TestWholeRoom(t *testing.T) {
 	w.waitConnections(0)
 
 	// Ana invites him. Nobody is listening, so the relay pushes Ben's phone.
-	// The Meet is addressed to the window in force when its 300 s wait ends.
+	// The Meet is addressed to the next hour's token, which Ben's phone listens on already.
 	ana.connect(w)
 	ana.write(acr1.FramePushRegister(ana.keys.PushTag(ana.pk), frame.EnvProduction, anaDevice))
 	ana.subscribe(w)
@@ -515,6 +515,90 @@ func TestWholeRoom(t *testing.T) {
 	}
 	ben.subscribe(w)
 	ben.sync() // delivered once only
+}
+
+// TestMissedMeet follows two Meets nobody answers, sent a minute before the hour ends:
+// each is pushed, the relay keeps both as ended (one the initiator took back, one that
+// timed out), tells the invited phone when it opens the app in the next hour, and drops
+// them when that phone says so. The initiator learns nothing of it.
+func TestMissedMeet(t *testing.T) {
+	w := newWorld(t)
+	ana, ben := newPhone(t, "ana"), newPhone(t, "ben")
+	pair(t, ana, ben, uint64(w.clock.now().Unix()))
+	benDevice := []byte{0xAB, 0xCD, 0xEF}
+
+	ben.connect(w)
+	ben.write(acr1.FramePushRegister(ben.keys.PushTag(ben.pk), frame.EnvProduction, benDevice))
+	ben.subscribe(w)
+	ben.sync()
+	ben.drop()
+	w.waitConnections(0)
+
+	w.tick(time.Duration(3600-w.clock.now().Unix()%3600-60) * time.Second) // xx:59:00
+	sentIn := w.window()
+	ana.connect(w)
+	meet := func(room []byte) []byte {
+		return acr1.FrameMeet(ana.keys.Presence(ana.peerPK, acr1.MeetWindow(uint64(w.clock.now().Unix()))), room,
+			ana.keys.MeetMAC(room), ana.keys.PushTag(ana.peerPK), make([]byte, 32))
+	}
+
+	// She asks, takes it back, and asks again 20 seconds later: two requests, two pushes.
+	first, second := random(t, 32), random(t, 32)
+	ana.write(meet(first))
+	ana.state(first, frame.StateWaiting)
+	w.expectPush(benDevice)
+	w.tick(20 * time.Second)
+	ana.write(acr1.FrameClose(first))
+	ana.state(first, frame.StateClosed)
+	ana.write(meet(second))
+	ana.state(second, frame.StateWaiting)
+	w.expectPush(benDevice)
+
+	// Nobody answers the second one. Its 300 s end in the next hour.
+	w.tick(300 * time.Second)
+	ana.state(second, frame.StateClosed)
+	if w.window() != sentIn+1 {
+		t.Fatalf("the test should have crossed one hour boundary: window %d, sent in %d", w.window(), sentIn)
+	}
+
+	// Ben opens the app. Both Meets went to this hour's token, and both MACs verify.
+	ben.connect(w)
+	ben.subscribe(w)
+	told := map[string]bool{}
+	for range 2 {
+		e, ok := ben.read().(frame.MeetEndedIn)
+		if !ok || !hmac.Equal(e.MAC[:], ben.keys.MeetMAC(e.Room[:])) ||
+			!bytes.Equal(e.Presence[:], ben.keys.Presence(ben.pk, w.window())) {
+			t.Fatalf("ben expected MEET_ENDED_IN with a valid MAC on this hour's token, got %#v", e)
+		}
+		told[string(e.Room[:])] = true
+	}
+	if !told[string(first)] || !told[string(second)] {
+		t.Fatal("ben was not told of both Meets")
+	}
+	ben.sync() // and of nothing else: no MEET_IN, as neither room waits any more
+
+	// Her phone's late CLOSE for the room that timed out changes nothing.
+	ana.write(acr1.FrameClose(second))
+	ana.sync()
+	ben.subscribe(w)
+	for range 2 {
+		if _, ok := ben.read().(frame.MeetEndedIn); !ok {
+			t.Fatal("an ended Meet was dropped by the initiator's CLOSE")
+		}
+	}
+
+	// He dismisses one and invites her back for the other: his phone drops both.
+	ben.write(acr1.FrameClose(first))
+	ben.write(acr1.FrameClose(second))
+	ben.subscribe(w)
+	ben.sync()
+	ana.sync() // she was told nothing about any of this
+	select {
+	case p := <-w.pusher.pushes:
+		t.Fatalf("an ended Meet was pushed: %x", p.device)
+	default:
+	}
 }
 
 // TestTamperedCiphertextIsRejected shows that the relay, or anyone on the path, cannot

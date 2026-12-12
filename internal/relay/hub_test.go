@@ -243,7 +243,7 @@ func TestClientMayNotSendHelloAgainOrRelayFrames(t *testing.T) {
 
 // ----------------------------------------------------------- meet and push
 
-func TestMeetToAnOfflinePhonePushesOncePerInterval(t *testing.T) {
+func TestEveryMeetToAnOfflinePhonePushes(t *testing.T) {
 	fx := newFixture(t)
 	_, anaC := fx.connect("ana")
 	_, benC := fx.connect("ben")
@@ -255,16 +255,64 @@ func TestMeetToAnOfflinePhonePushesOncePerInterval(t *testing.T) {
 	}
 	m := meetFrame()
 	m.Room = tk(0x53)
-	fx.tick(4 * time.Minute)
-	fx.handle(anaC, m)
-	if len(fx.push.pushes) != 1 {
-		t.Fatal("pushed twice within 5 minutes")
-	}
-	m.Room = tk(0x54)
-	fx.tick(time.Minute)
+	fx.tick(10 * time.Second)
 	fx.handle(anaC, m)
 	if len(fx.push.pushes) != 2 {
-		t.Fatal("no push after 5 minutes")
+		t.Fatal("a second Meet within minutes was not pushed")
+	}
+	// The same MEET again is the initiator reconnecting, not a new request.
+	ana2, ana2C := fx.connect("ana again")
+	fx.handle(ana2C, m)
+	ana2.state(tk(0x53), frame.StateWaiting)
+	if len(fx.push.pushes) != 2 {
+		t.Fatal("a repeated MEET was pushed again")
+	}
+	// A Meet that ends is not pushed either.
+	fx.tick(5 * time.Minute)
+	if len(fx.push.pushes) != 2 {
+		t.Fatal("an ended Meet was pushed")
+	}
+}
+
+func TestPushesPerTagAreCappedPerHour(t *testing.T) {
+	fx := newFixtureWith(t, noRates())
+	_, anaC := fx.connect("ana")
+	_, benC := fx.connect("ben")
+	fx.handle(benC, frame.PushRegister{Tag: pushBen, Environment: frame.EnvProduction, APNsToken: []byte("ben-device")})
+	fx.handle(benC, frame.PushRegister{Tag: tk(0xB2), Environment: frame.EnvProduction, APNsToken: []byte("ben-other-contact")})
+
+	n := byte(0)
+	meet := func(tag frame.Token) {
+		n++
+		m := meetFrame()
+		m.Room, m.RecipientPushTag = tk(n), tag
+		fx.handle(anaC, m)
+		fx.handle(anaC, frame.Close{Room: m.Room}) // stay under the rooms-per-socket limit
+	}
+	for i := 0; i < 60; i++ {
+		fx.tick(30 * time.Second)
+		meet(pushBen)
+	}
+	if len(fx.push.pushes) != 60 {
+		t.Fatalf("pushes before the cap: %d", len(fx.push.pushes))
+	}
+	meet(pushBen) // the 61st in the hour that began with the first
+	if len(fx.push.pushes) != 60 {
+		t.Fatal("pushed past the cap")
+	}
+	meet(tk(0xB2)) // another tag has its own count
+	if len(fx.push.pushes) != 61 {
+		t.Fatal("the cap of one tag held back another")
+	}
+	fx.tick(30*time.Minute + 29*time.Second)
+	meet(pushBen) // one second short of an hour after the first push
+	if len(fx.push.pushes) != 61 {
+		t.Fatal("pushed before the hour was over")
+	}
+	fx.tick(time.Second)
+	meet(pushBen)
+	if len(fx.push.pushes) != 62 {
+		t.Fatal("no push once the hour was over")
 	}
 }
 
@@ -483,7 +531,7 @@ func TestRejoinWithinTheGraceIsInvisibleToThePeer(t *testing.T) {
 	ana.none()
 }
 
-func TestDataForAPausedMemberPushesAtMostOncePer5Minutes(t *testing.T) {
+func TestDataForAnAbsentMemberPushesOncePerAbsence(t *testing.T) {
 	fx := newFixture(t)
 	ana, anaC, _, benC := fx.openRoom()
 	fx.handle(benC, frame.PushRegister{Tag: pushBen, Environment: 1, APNsToken: []byte("ben-device")})
@@ -494,11 +542,41 @@ func TestDataForAPausedMemberPushesAtMostOncePer5Minutes(t *testing.T) {
 	if len(fx.push.pushes) != 1 {
 		t.Fatalf("pushes: %d", len(fx.push.pushes))
 	}
-	fx.tick(5 * time.Minute)
+	fx.tick(10 * time.Minute)
 	ana.state(roomR, frame.StatePaused)
 	fx.send(ana, anaC, 6, ct(9, 48))
+	if len(fx.push.pushes) != 1 {
+		t.Fatalf("pushed again while he was still away: %d", len(fx.push.pushes))
+	}
+
+	// He opens the app, takes what waited, and leaves again: the next DATA pushes.
+	ben2, ben2C := fx.connect("ben again")
+	fx.handle(ben2C, frame.Join{Room: roomR})
+	for i := 1; i <= 6; i++ {
+		ben2.next()
+	}
+	ben2.state(roomR, frame.StateOpen)
+	ana.state(roomR, frame.StateOpen)
+	fx.handle(ben2C, frame.Received{Room: roomR, Seq: 6})
+	fx.hub.Detach(ben2C)
+	fx.send(ana, anaC, 7, ct(7, 48))
+	fx.send(ana, anaC, 8, ct(8, 48))
 	if len(fx.push.pushes) != 2 {
-		t.Fatalf("pushes after 5 minutes: %d", len(fx.push.pushes))
+		t.Fatalf("pushes after he was back and left: %d", len(fx.push.pushes))
+	}
+}
+
+// A push the cap or a missing registration held back does not use up the absence.
+func TestAnAbsenceIsNotSpentByAPushThatWasNotSent(t *testing.T) {
+	fx := newFixture(t)
+	ana, anaC, _, benC := fx.openRoom()
+	fx.hub.Detach(benC)
+	fx.send(ana, anaC, 1, ct(1, 48)) // Ben has no registration yet
+	_, otherC := fx.connect("ben's phone registering")
+	fx.handle(otherC, frame.PushRegister{Tag: pushBen, Environment: 1, APNsToken: []byte("ben-device")})
+	fx.send(ana, anaC, 2, ct(2, 48))
+	if len(fx.push.pushes) != 1 {
+		t.Fatalf("pushes: %d", len(fx.push.pushes))
 	}
 }
 
@@ -736,6 +814,210 @@ func TestDeclineClosesTheWaitingRoom(t *testing.T) {
 	fx.handle(benC, frame.Close{Room: roomR})
 	ana.state(roomR, frame.StateClosed)
 	ben.none()
+
+	// A declined Meet is over: nothing is kept, and nothing comes on the next SUBSCRIBE.
+	fx.handle(benC, frame.Subscribe{Tokens: []frame.Token{presenceBen}})
+	ben.none()
+	if len(fx.hub.ended) != 0 || fx.hub.endedAge.Len() != 0 {
+		t.Fatal("a declined Meet was kept as ended")
+	}
+}
+
+// ------------------------------------------------------------ ended Meets
+
+func (c *client) meetEnded(room frame.Token) {
+	c.t.Helper()
+	if f, ok := c.next().(frame.MeetEndedIn); !ok || f.Room != room || f.MAC != macR || f.Presence != presenceBen {
+		c.t.Fatalf("%s: expected MEET_ENDED_IN for room %x, got %+v", c.name, room[:1], f)
+	}
+}
+
+func (fx *fixture) endedCount() int {
+	fx.t.Helper()
+	n := 0
+	for _, set := range fx.hub.endedAt {
+		n += len(set)
+	}
+	if n != len(fx.hub.ended) || n != fx.hub.endedAge.Len() {
+		fx.t.Fatalf("ended Meets indexed unevenly: %d by R, %d by token, %d by age", len(fx.hub.ended), n, fx.hub.endedAge.Len())
+	}
+	return n
+}
+
+func TestMeetThatTimesOutIsKeptAsEnded(t *testing.T) {
+	fx := newFixture(t)
+	ana, anaC := fx.connect("ana")
+	ben, benC := fx.connect("ben")
+	fx.handle(benC, frame.Subscribe{Tokens: []frame.Token{presenceBen}})
+	fx.handle(anaC, meetFrame())
+	ana.state(roomR, frame.StateWaiting)
+	ben.next() // MEET_IN
+
+	fx.tick(300 * time.Second)
+	ana.state(roomR, frame.StateClosed)
+	ana.none()
+	ben.meetEnded(roomR) // his invitation closes now, not when his own timer runs out
+	ben.none()
+
+	// A phone that comes later is told on SUBSCRIBE, and again on the next one.
+	late, lateC := fx.connect("ben later")
+	fx.handle(lateC, frame.Subscribe{Tokens: []frame.Token{tk(0x01), presenceBen}})
+	late.meetEnded(roomR)
+	fx.handle(lateC, frame.Subscribe{Tokens: []frame.Token{presenceBen}})
+	late.meetEnded(roomR)
+	late.none()
+	if fx.endedCount() != 1 {
+		t.Fatal("not kept once")
+	}
+	// The room itself is gone.
+	fx.handle(lateC, frame.Join{Room: roomR})
+	late.err(frame.ErrRoomUnknown, roomR)
+}
+
+func TestMeetTheInitiatorTakesBackIsKeptAsEnded(t *testing.T) {
+	fx := newFixture(t)
+	ana, anaC := fx.connect("ana")
+	fx.handle(anaC, meetFrame())
+	ana.state(roomR, frame.StateWaiting)
+	fx.handle(anaC, frame.Close{Room: roomR})
+	ana.state(roomR, frame.StateClosed)
+
+	ben, benC := fx.connect("ben")
+	fx.handle(benC, frame.Subscribe{Tokens: []frame.Token{presenceBen}})
+	ben.meetEnded(roomR)
+	ben.none()
+	ana.none() // she is told nothing about it
+}
+
+func TestOnlyTheInvitedPhoneDropsAnEndedMeet(t *testing.T) {
+	fx := newFixture(t)
+	ana, anaC := fx.connect("ana")
+	fx.handle(anaC, meetFrame())
+	ana.state(roomR, frame.StateWaiting)
+	fx.tick(300 * time.Second)
+	ana.state(roomR, frame.StateClosed)
+
+	// Her phone still owes the relay a CLOSE for the room that timed out.
+	fx.handle(anaC, frame.Close{Room: roomR})
+	_, strangerC := fx.connect("stranger")
+	fx.handle(strangerC, frame.Close{Room: roomR})
+	if fx.endedCount() != 1 {
+		t.Fatal("dropped by a socket the Meet was not addressed to")
+	}
+
+	ben, benC := fx.connect("ben")
+	fx.handle(benC, frame.Subscribe{Tokens: []frame.Token{presenceBen}})
+	ben.meetEnded(roomR)
+	fx.handle(benC, frame.Close{Room: roomR}) // Not now, or he invited her back
+	ben.none()
+	fx.handle(benC, frame.Subscribe{Tokens: []frame.Token{presenceBen}})
+	ben.none()
+	ana.none()
+	if fx.endedCount() != 0 {
+		t.Fatal("kept after the invited phone dropped it")
+	}
+}
+
+func TestEndedMeetExpires7200SecondsAfterItsMeet(t *testing.T) {
+	fx := newFixture(t)
+	_, anaC := fx.connect("ana")
+	fx.handle(anaC, meetFrame())
+	fx.tick(300 * time.Second)
+
+	ben, benC := fx.connect("ben")
+	fx.tick(6899 * time.Second) // 7,199 s after the MEET
+	fx.handle(benC, frame.Subscribe{Tokens: []frame.Token{presenceBen}})
+	ben.meetEnded(roomR)
+	fx.tick(time.Second)
+	fx.handle(benC, frame.Subscribe{Tokens: []frame.Token{presenceBen}})
+	ben.none()
+	if fx.endedCount() != 0 {
+		t.Fatal("kept past its lifetime")
+	}
+}
+
+// Ended Meets are kept in the order they ended, which is not quite the order they
+// expire in. One that expired behind a younger one is not sent, and goes with it.
+func TestEndedMeetBehindAYoungerOneIsNotSentOnceExpired(t *testing.T) {
+	fx := newFixtureWith(t, noRates())
+	_, anaC := fx.connect("ana")
+	first, second := meetFrame(), meetFrame()
+	second.Room = tk(0x53)
+
+	fx.handle(anaC, first) // expires at 7,200 s
+	fx.tick(100 * time.Second)
+	fx.handle(anaC, second) // expires at 7,300 s
+	fx.tick(50 * time.Second)
+	fx.handle(anaC, frame.Close{Room: second.Room}) // ends first, at 150 s
+	fx.tick(150 * time.Second)                      // the other times out at 300 s
+	if fx.endedCount() != 2 {
+		t.Fatalf("kept: %d", fx.endedCount())
+	}
+
+	fx.tick(6950 * time.Second) // 7,250 s
+	ben, benC := fx.connect("ben")
+	fx.handle(benC, frame.Subscribe{Tokens: []frame.Token{presenceBen}})
+	ben.meetEnded(second.Room)
+	ben.none()
+	fx.tick(50 * time.Second) // 7,300 s
+	if fx.endedCount() != 0 {
+		t.Fatalf("kept after both expired: %d", fx.endedCount())
+	}
+}
+
+func TestEndedMeetStoreIsCapped(t *testing.T) {
+	limits := noRates()
+	limits.MaxEndedMeets = 2
+	fx := newFixtureWith(t, limits)
+	_, anaC := fx.connect("ana")
+	for i := byte(1); i <= 3; i++ {
+		m := meetFrame()
+		m.Room = tk(i)
+		fx.handle(anaC, m)
+		fx.handle(anaC, frame.Close{Room: m.Room})
+	}
+	if fx.endedCount() != 2 {
+		t.Fatalf("kept: %d", fx.endedCount())
+	}
+	ben, benC := fx.connect("ben")
+	fx.handle(benC, frame.Subscribe{Tokens: []frame.Token{presenceBen}})
+	ben.next()
+	ben.next()
+	ben.none() // the third just ended
+}
+
+func TestTheSameMeetAgainForAnEndedRoomWaitsAgain(t *testing.T) {
+	fx := newFixture(t)
+	ana, anaC := fx.connect("ana")
+	fx.handle(anaC, meetFrame())
+	ana.state(roomR, frame.StateWaiting)
+	fx.tick(300 * time.Second)
+	ana.state(roomR, frame.StateClosed)
+
+	fx.handle(anaC, meetFrame())
+	ana.state(roomR, frame.StateWaiting)
+	if fx.endedCount() != 0 {
+		t.Fatal("a waiting room is also kept as ended")
+	}
+	ben, benC := fx.connect("ben")
+	fx.handle(benC, frame.Subscribe{Tokens: []frame.Token{presenceBen}})
+	if _, ok := ben.next().(frame.MeetIn); !ok {
+		t.Fatal("expected MEET_IN for the room that waits again")
+	}
+	ben.none()
+}
+
+func TestARoomThatOpenedLeavesNoEndedMeet(t *testing.T) {
+	fx := newFixture(t)
+	ana, anaC, ben, benC := fx.openRoom()
+	fx.handle(anaC, frame.Close{Room: roomR})
+	ana.state(roomR, frame.StateClosed)
+	ben.state(roomR, frame.StateClosed)
+	fx.handle(benC, frame.Subscribe{Tokens: []frame.Token{presenceBen}})
+	ben.none()
+	if fx.endedCount() != 0 {
+		t.Fatal("an answered Meet was kept as ended")
+	}
 }
 
 func TestRoomLimitPerConnection(t *testing.T) {
@@ -924,16 +1206,20 @@ func TestDetachDropsSubscriptions(t *testing.T) {
 	fx.hub.Detach(benC) // twice is harmless
 }
 
-func TestPushRateLimitEntriesAreForgotten(t *testing.T) {
+func TestPushCountsAreForgottenAfterTheirHour(t *testing.T) {
 	fx := newFixture(t)
 	_, anaC := fx.connect("ana")
 	fx.handle(anaC, frame.PushRegister{Tag: pushAna, Environment: 0, APNsToken: []byte("a")})
 	fx.hub.mu.Lock()
 	fx.hub.pushTo(pushAna, fx.clock.now())
 	fx.hub.mu.Unlock()
-	fx.tick(5 * time.Minute)
-	if len(fx.hub.lastPush) != 0 {
-		t.Fatal("rate-limit entry kept after its interval")
+	fx.tick(59 * time.Minute)
+	if len(fx.hub.pushes) != 1 {
+		t.Fatal("push count dropped inside its hour")
+	}
+	fx.tick(time.Minute)
+	if len(fx.hub.pushes) != 0 {
+		t.Fatal("push count kept after its hour")
 	}
 }
 

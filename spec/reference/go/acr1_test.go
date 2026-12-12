@@ -116,7 +116,8 @@ func TestVectors(t *testing.T) {
 	}
 	if MeetWindow(uint64(d["now"].(float64))) != uint64(d["meet_window"].(float64)) ||
 		MeetWindow(uint64(d["late_in_hour"].(float64))) != uint64(d["meet_window_late_in_hour"].(float64)) ||
-		uint64(d["meet_window_late_in_hour"].(float64)) != w+1 {
+		uint64(d["meet_window"].(float64)) != w+1 || uint64(d["meet_window_late_in_hour"].(float64)) != w+1 ||
+		MeetWindow(w*3600) != w+1 || MeetWindow(w*3600+3599) != w+1 {
 		t.Error("meet window")
 	}
 	anaPK, benPK := unhex(t, p.AnaPub), unhex(t, p.BenPub)
@@ -186,6 +187,7 @@ func TestVectors(t *testing.T) {
 	eq(t, "frame subscribe", FrameSubscribe(pw, k.Presence(benPK, w+1)), f["subscribe_ben"])
 	eq(t, "frame meet", FrameMeet(pw, room, k.MeetMAC(room), k.PushTag(benPK), k.PushTag(anaPK)), f["meet_ana_to_ben"])
 	eq(t, "frame meet in", FrameMeetIn(pw, room, k.MeetMAC(room)), f["meet_in"])
+	eq(t, "frame meet ended in", FrameMeetEndedIn(pw, room, k.MeetMAC(room)), f["meet_ended_in"])
 	eq(t, "frame join push on", FrameJoin(room, k.PushTag(benPK)), f["join_ben_push_on"])
 	eq(t, "frame join push off", FrameJoin(room, zero), f["join_push_off"])
 	eq(t, "frame data", FrameData(room, 2, unhex(t, v.Transport[0].Ciphertext)), f["data"])

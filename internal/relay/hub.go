@@ -1,6 +1,7 @@
 // Package relay is the relay's in-memory core: subscriptions, Meet routing, rooms,
-// delivery of DATA until the receiver confirms it, expiry, Forget notices and push
-// registrations (spec/protocol.md sections 4, 7 and 8; docs/design.md).
+// delivery of DATA until the receiver confirms it, expiry, Meets that ended unanswered,
+// Forget notices and push registrations (spec/protocol.md sections 4, 7 and 8;
+// docs/design.md).
 //
 // The Hub holds all state in RAM behind one mutex. It never blocks on a client: frames
 // go to Client.Send, which queues them and reports a full queue, and the Hub then asks
@@ -27,7 +28,9 @@ type Config struct {
 	BufferBytes       int           // the same, in ciphertext bytes
 	NoticeLifetime    time.Duration // Forget notices waiting for delivery
 	PushLifetime      time.Duration // push registrations
-	PushInterval      time.Duration // at most one push per push tag in this interval
+	PushWindow        time.Duration // the push cap is counted over this span, from a tag's first push
+	PushesPerWindow   int           // pushes per push tag in one PushWindow
+	EndedMeetLifetime time.Duration // from MEET: how long a Meet nobody answered is kept as ended
 	MaxRoomsPerClient int
 }
 
@@ -40,7 +43,9 @@ func DefaultConfig() Config {
 		BufferBytes:       2 << 20,
 		NoticeLifetime:    30 * 24 * time.Hour,
 		PushLifetime:      30 * 24 * time.Hour,
-		PushInterval:      5 * time.Minute,
+		PushWindow:        time.Hour,
+		PushesPerWindow:   60,
+		EndedMeetLifetime: 7200 * time.Second,
 		MaxRoomsPerClient: 50,
 	}
 }
@@ -72,6 +77,7 @@ type member struct {
 	conn       *Conn // nil while the socket is gone
 	pushTag    frame.Token
 	goneAt     time.Time
+	pushed     bool      // a push for waiting DATA went out since this member's socket left
 	stored     uint64    // the highest Seq of this member's own DATA the relay accepted
 	inbox      []pending // DATA for this member that it has not confirmed, in order
 	inboxBytes int
@@ -93,6 +99,16 @@ type room struct {
 	meetMAC      frame.Token
 }
 
+// endedMeet is a Meet nobody answered. The relay keeps it for a while after its room
+// closed, so that the invited phone learns that it ended (spec 4).
+type endedMeet struct {
+	presence  frame.Token
+	room      frame.Token
+	mac       frame.Token
+	expiresAt time.Time
+	age       *list.Element // its place in Hub.endedAge
+}
+
 type notice struct {
 	kind      byte
 	mac       frame.Token
@@ -105,6 +121,12 @@ type pushRegistration struct {
 	apnsToken   []byte
 	environment byte
 	expiresAt   time.Time
+}
+
+// pushCount counts a push tag's pushes in the window that began with the first of them.
+type pushCount struct {
+	since time.Time
+	n     int
 }
 
 // Stats are the only figures the relay reports: aggregate counts, no identifiers.
@@ -127,9 +149,12 @@ type Hub struct {
 	rooms     map[frame.Token]*room
 	waiting   map[frame.Token]map[*room]struct{} // meet presence token → waiting rooms
 	notices   map[frame.Token][]*notice
-	noticeAge *list.List // every stored Forget notice once, oldest first
+	noticeAge *list.List                              // every stored Forget notice once, oldest first
+	ended     map[frame.Token]*endedMeet              // by R
+	endedAt   map[frame.Token]map[*endedMeet]struct{} // meet presence token → ended Meets
+	endedAge  *list.List                              // every ended Meet once, in the order they ended
 	pushRegs  map[frame.Token]pushRegistration
-	lastPush  map[frame.Token]time.Time
+	pushes    map[frame.Token]pushCount
 	forwarded uint64
 }
 
@@ -145,8 +170,11 @@ func New(cfg Config, limits Limits, now func() time.Time, push Pusher) *Hub {
 		waiting:   map[frame.Token]map[*room]struct{}{},
 		notices:   map[frame.Token][]*notice{},
 		noticeAge: list.New(),
+		ended:     map[frame.Token]*endedMeet{},
+		endedAt:   map[frame.Token]map[*endedMeet]struct{}{},
+		endedAge:  list.New(),
 		pushRegs:  map[frame.Token]pushRegistration{},
-		lastPush:  map[frame.Token]time.Time{},
+		pushes:    map[frame.Token]pushCount{},
 	}
 }
 
@@ -204,9 +232,7 @@ func (h *Hub) Handle(c *Conn, f frame.Frame) bool {
 	case frame.Received:
 		h.received(c, f)
 	case frame.Close:
-		if r, ok := h.rooms[f.Room]; ok {
-			h.closeRoom(r)
-		}
+		h.close(c, f.Room)
 	case frame.Notice:
 		h.notice(c, f)
 	case frame.PushRegister:
@@ -248,6 +274,7 @@ func roomOf(f frame.Frame) frame.Token {
 
 func (h *Hub) subscribe(c *Conn, tokens []frame.Token) {
 	h.setSubscriptions(c, tokens)
+	now := h.now()
 	for _, t := range tokens {
 		// Forget notices waiting for this token: deliver once, then drop every copy.
 		for _, n := range append([]*notice(nil), h.notices[t]...) {
@@ -258,6 +285,13 @@ func (h *Hub) subscribe(c *Conn, tokens []frame.Token) {
 		for r := range h.waiting[t] {
 			if r.members[0].conn != c {
 				h.send(c, frame.MeetIn{Presence: t, Room: r.id, MAC: r.meetMAC})
+			}
+		}
+		// Meets that ended unanswered, again on every SUBSCRIBE until the invited phone
+		// drops them or they expire.
+		for e := range h.endedAt[t] {
+			if now.Before(e.expiresAt) {
+				h.send(c, frame.MeetEndedIn{Presence: t, Room: e.room, MAC: e.mac})
 			}
 		}
 	}
@@ -295,6 +329,9 @@ func (h *Hub) meet(c *Conn, f frame.Meet) {
 	if len(c.members) >= h.cfg.MaxRoomsPerClient {
 		h.send(c, frame.Error{Value: frame.ErrRateLimited, Room: f.Room})
 		return
+	}
+	if e, ok := h.ended[f.Room]; ok {
+		h.dropEnded(e) // the same Meet, sent again after its room was gone: it waits again
 	}
 	now := h.now()
 	r := &room{
@@ -378,6 +415,7 @@ func (h *Hub) bind(r *room, slot *member, c *Conn, pushTag frame.Token) {
 		delete(old.members, slot)
 	}
 	slot.conn = c
+	slot.pushed = false
 	if pushTag != frame.Zero {
 		slot.pushTag = pushTag
 	}
@@ -436,8 +474,9 @@ func (h *Hub) data(c *Conn, f frame.Data) {
 		if to.conn != nil {
 			h.send(to.conn, frame.DataIn{Room: f.Room, Seq: f.Seq, Ciphertext: f.Ciphertext})
 			h.forwarded += uint64(len(f.Ciphertext))
-		} else {
-			h.pushTo(to.pushTag, h.now())
+		} else if !to.pushed {
+			// One push per absence: the next can follow once the member has been back.
+			to.pushed = h.pushTo(to.pushTag, h.now())
 		}
 		return
 	}
@@ -461,8 +500,29 @@ func (h *Hub) received(c *Conn, f frame.Received) {
 	self.inbox = append(self.inbox[:0:0], self.inbox[n:]...)
 }
 
-func (h *Hub) closeRoom(r *room) {
+// close handles CLOSE. Anyone who knows R closes its room. For a waiting room the relay
+// tells the invited phone's decline from the initiator taking the Meet back: only a phone
+// the Meet was addressed to subscribes to its token. A declined Meet is over; one the
+// initiator took back is kept as ended. The same test guards an ended Meet: the invited
+// phone drops it, and an initiator's late CLOSE for a room that timed out does not.
+func (h *Hub) close(c *Conn, id frame.Token) {
+	if r, ok := h.rooms[id]; ok {
+		_, invited := h.subs[r.meetPresence][c]
+		h.closeRoom(r, !invited)
+		return
+	}
+	if e, ok := h.ended[id]; ok {
+		if _, invited := h.subs[e.presence][c]; invited {
+			h.dropEnded(e)
+		}
+	}
+}
+
+// closeRoom ends a room. unanswered says that a waiting room did not end by the invited
+// phone declining; its Meet is then kept as ended.
+func (h *Hub) closeRoom(r *room, unanswered bool) {
 	now := h.now()
+	waiting := r.state == frame.StateWaiting
 	r.state = frame.StateClosed
 	for _, m := range r.members {
 		if m == nil {
@@ -479,6 +539,39 @@ func (h *Hub) closeRoom(r *room) {
 	}
 	h.unindexWaiting(r)
 	delete(h.rooms, r.id)
+	if waiting && unanswered {
+		h.keepEnded(r, now)
+	}
+}
+
+// keepEnded files a Meet nobody answered and tells the phones subscribed to its token
+// now; subscribe tells those that come later. With the store full the Meet just ends.
+func (h *Hub) keepEnded(r *room, now time.Time) {
+	expiresAt := r.createdAt.Add(h.cfg.EndedMeetLifetime)
+	if !now.Before(expiresAt) || len(h.ended) >= h.limits.MaxEndedMeets {
+		return
+	}
+	e := &endedMeet{presence: r.meetPresence, room: r.id, mac: r.meetMAC, expiresAt: expiresAt}
+	h.ended[e.room] = e
+	if h.endedAt[e.presence] == nil {
+		h.endedAt[e.presence] = map[*endedMeet]struct{}{}
+	}
+	h.endedAt[e.presence][e] = struct{}{}
+	e.age = h.endedAge.PushBack(e)
+	for sub := range h.subs[e.presence] {
+		h.send(sub, frame.MeetEndedIn{Presence: e.presence, Room: e.room, MAC: e.mac})
+	}
+}
+
+func (h *Hub) dropEnded(e *endedMeet) {
+	h.endedAge.Remove(e.age)
+	delete(h.ended, e.room)
+	if set := h.endedAt[e.presence]; set != nil {
+		delete(set, e)
+		if len(set) == 0 {
+			delete(h.endedAt, e.presence)
+		}
+	}
 }
 
 func (h *Hub) unindexWaiting(r *room) {
@@ -555,27 +648,35 @@ func (h *Hub) dropNotice(n *notice) {
 
 // -------------------------------------------------------------------- push
 
-// pushTo sends a content-free push for a registered tag, at most once per interval.
-func (h *Hub) pushTo(tag frame.Token, now time.Time) {
+// pushTo sends a content-free push for a registered tag and reports whether it did. A
+// tag gets at most PushesPerWindow pushes in a PushWindow that starts with the first of
+// them; what a skipped push was about is delivered all the same.
+func (h *Hub) pushTo(tag frame.Token, now time.Time) bool {
 	if tag == frame.Zero || h.push == nil {
-		return
+		return false
 	}
 	reg, ok := h.pushRegs[tag]
 	if !ok || !now.Before(reg.expiresAt) {
-		return
+		return false
 	}
-	if last, ok := h.lastPush[tag]; ok && now.Sub(last) < h.cfg.PushInterval {
-		return
+	count, ok := h.pushes[tag]
+	if !ok || now.Sub(count.since) >= h.cfg.PushWindow {
+		count = pushCount{since: now}
 	}
-	h.lastPush[tag] = now
+	if count.n >= h.cfg.PushesPerWindow {
+		return false
+	}
+	count.n++
+	h.pushes[tag] = count
 	h.push.Push(reg.apnsToken, reg.environment)
+	return true
 }
 
 // -------------------------------------------------------------------- time
 
 // Tick runs the timers: room expiry, the waiting timeout, pausing members whose socket
-// has been gone for the reconnect grace, and expiry of notices, push registrations and
-// push rate-limit entries. The server calls it every second.
+// has been gone for the reconnect grace, and expiry of ended Meets, notices, push
+// registrations and push counts. The server calls it every second.
 func (h *Hub) Tick() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -583,9 +684,9 @@ func (h *Hub) Tick() {
 	for _, r := range h.rooms {
 		switch {
 		case !now.Before(r.expiresAt):
-			h.closeRoom(r)
+			h.closeRoom(r, true)
 		case r.state == frame.StateWaiting && now.Sub(r.createdAt) >= h.cfg.WaitingTimeout:
-			h.closeRoom(r)
+			h.closeRoom(r, true)
 		case r.state == frame.StateOpen:
 			for i, m := range r.members {
 				if m != nil && m.conn == nil && now.Sub(m.goneAt) >= h.cfg.ReconnectGrace {
@@ -612,9 +713,20 @@ func (h *Hub) Tick() {
 			delete(h.pushRegs, tag)
 		}
 	}
-	for tag, last := range h.lastPush {
-		if now.Sub(last) >= h.cfg.PushInterval {
-			delete(h.lastPush, tag)
+	// Ended Meets are kept in the order they ended. Each expires a fixed time after its
+	// MEET arrived, which was up to WaitingTimeout before it ended, so this is not quite
+	// the order of expiry: one behind a younger Meet stays in memory that much longer at
+	// most. It is not sent in that time (subscribe checks), and a tick stays cheap.
+	for e := h.endedAge.Front(); e != nil; e = h.endedAge.Front() {
+		ended := e.Value.(*endedMeet)
+		if now.Before(ended.expiresAt) {
+			break
+		}
+		h.dropEnded(ended)
+	}
+	for tag, count := range h.pushes {
+		if now.Sub(count.since) >= h.cfg.PushWindow {
+			delete(h.pushes, tag)
 		}
 	}
 }

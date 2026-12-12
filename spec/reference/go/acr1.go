@@ -123,10 +123,15 @@ func HourWindow(unix uint64) uint64 { return unix / 3600 }
 // MeetWait is how long a Meet waits on the relay, in seconds.
 const MeetWait = 300
 
-// MeetWindow is the window a Meet is addressed to: the one in force when its wait
-// ends. The recipient subscribes to its current and next window, so whenever it
-// connects during the wait, one of them is this window.
-func MeetWindow(unix uint64) uint64 { return (unix + MeetWait) / 3600 }
+// EndedMeetLifetime is how long after a MEET the relay keeps it as an ended Meet, in
+// seconds.
+const EndedMeetLifetime = 7200
+
+// MeetWindow is the window a Meet is addressed to: the next one. The recipient
+// subscribes to its current and next window, so it is subscribed to this one from the
+// moment the Meet is sent until the window ends, one to two hours later: throughout
+// the wait, and long enough afterwards to be told of a Meet it missed.
+func MeetWindow(unix uint64) uint64 { return unix/3600 + 1 }
 
 // NoticeWindows is how many hourly presence tokens a NOTICE carries (30 days).
 const NoticeWindows = 720
@@ -391,6 +396,7 @@ const (
 	FError
 	FPong
 	FStored
+	FMeetEndedIn
 )
 
 func varField(b []byte) []byte { return cat(be32(uint32(len(b))), b) }
@@ -404,6 +410,11 @@ func FrameMeet(presence, room, mac, recipientPushTag, ownPushTag []byte) []byte 
 }
 func FrameMeetIn(presence, room, mac []byte) []byte { return cat([]byte{FMeetIn}, presence, room, mac) }
 func FrameJoin(room, ownPushTag []byte) []byte      { return cat([]byte{FJoin}, room, ownPushTag) }
+
+// FrameMeetEndedIn tells a phone that a Meet to this token ended unanswered.
+func FrameMeetEndedIn(presence, room, mac []byte) []byte {
+	return cat([]byte{FMeetEndedIn}, presence, room, mac)
+}
 func FrameData(room []byte, seq uint64, ct []byte) []byte {
 	return cat([]byte{FData}, room, be64(seq), varField(ct))
 }

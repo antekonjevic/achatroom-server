@@ -8,7 +8,7 @@ protect against the other person or a compromised phone, and the app says so.
 | Relay operator (including us) | IPs during connections, timing, 256-byte size buckets, ciphertext | Content yes; some metadata no | Noise KKpsk2 end to end, rotating tokens, no logs |
 | Network observer / ISP | That the app is used, timing | Content yes | TLS 1.3 to the relay, Noise inside |
 | Apple | Push deliveries if push is on | Content yes | Fixed alert text only |
-| Seizure of the relay server | RAM at that moment: tokens, encrypted buffers | Yes | No keys on the server, nothing on disk |
+| Seizure of the relay server | RAM at that moment: tokens, encrypted buffers, the unanswered Meets of the last two hours (token, R, MAC) | Yes | No keys on the server, nothing on disk |
 | Legal order served on the operator | Nothing stored | Yes | The operator's published law-enforcement statement |
 | Thief with a locked phone | Nothing | Yes | Face ID lock, Keychain locked while device locked |
 | Someone with your unlocked phone and app | Contacts, currently open rooms | No | Mitigated by auto-lock and panic wipe |
@@ -23,6 +23,8 @@ protect against the other person or a compromised phone, and the app says so.
 - How many presence tokens one connection subscribes to in an hour (contact count).
   Tokens are directional, so two contacts' subscriptions cannot be linked to each other.
 - The two connections of a room, linked when MEET is sent, and how long the room lasts.
+- A Meet nobody answered, for up to two hours after it was sent: its presence token, and
+  the connection that is later told of it (protocol section 9).
 - With push on, a stable push tag per contact.
 
 ## Limits of "in person"
