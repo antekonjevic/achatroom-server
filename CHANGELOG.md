@@ -1,0 +1,49 @@
+# Changes
+
+Releases are git tags `vX.Y.Z`. Each is built reproducibly into a Docker image whose digest
+is printed in the release run; `docs/deploy.md` explains how to rebuild one and compare.
+The protocol version (section 7 of `spec/protocol.md`, HELLO) is separate from the relay
+version and is 1 throughout.
+
+## v1.0.0
+
+The first release the published app is built against. Protocol version 1 is final; the
+documentation says so and where the project's own security assessment is (`README.md`,
+`SECURITY.md`, `spec/protocol.md` sections 10 and 11). Hardening, with no change on the
+wire:
+
+- The reconnecting MEET is refused from a socket subscribed to the Meet's token, so the
+  invited phone can no longer replay the MEET it was sent and take the initiator's place.
+- Limits that hold for everyone together, so that memory is bounded however many sockets
+  an attacker opens: 5,000 sockets served at once (`RELAY_MAX_CONNECTIONS`; more get
+  HTTP 503), 256 MB of held DATA in all inboxes (ERROR 5 beyond, like a full inbox), and
+  a send queue bounded at 16 MB as well as 1,024 frames.
+- The push-registration store holds 100,000 entries (was 1,000,000) and drops the entry
+  last made longest ago instead of refusing new ones; a phone registers again on every
+  connection, so an honest entry that was pushed out comes back. Expiry walks only the
+  entries that are due.
+- The status line reports `held_bytes`.
+
+## v0.2.0 — 2026-12-12
+
+- A Meet that ends unanswered (its 300 s ran out, or the initiator took it back) is kept
+  for up to 7,200 s after it was sent and reported to the invited phone with the new frame
+  MEET_ENDED_IN (0x88), at once and on every later SUBSCRIBE, until that phone drops it with
+  CLOSE. A decline or an opened room leaves nothing. At most 100,000 such records.
+- Meets are addressed to the next hour's presence token, so the invited phone stays
+  subscribed through the wait, across the hour boundary and for 55 to 115 minutes after.
+- Push alerts follow requests: one per Meet that finds nobody subscribed, one per room
+  member per absence, none for an ended Meet, at most 60 per push tag per hour. The one-per-
+  5-minutes limit is gone.
+- `scripts/install.sh`: root's own core-dump limit is set too (Ubuntu 26.04 gives root an
+  unlimited one), and a host name that does not resolve is a clear error instead of a
+  reported success.
+- Phones built before app 0.2 (4) drop the connection on frame 0x88, so the app was
+  updated before this relay.
+
+## v0.1.0 — 2026-12-09
+
+First release: the ACR1 protocol with two reference implementations and test vectors, the
+relay (rooms, subscriptions, Meet routing, lossless DATA with STORED and RECEIVED, slot
+takeover on reconnect, Forget notices, push registrations, rate limits), content-free APNs
+alerts, the reproducible image build and `scripts/install.sh`.

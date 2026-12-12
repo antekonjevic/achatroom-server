@@ -26,6 +26,7 @@ type Config struct {
 	ReconnectGrace    time.Duration // a member's socket gone this long → peer paused
 	BufferFrames      int           // DATA held for one member until it confirms them
 	BufferBytes       int           // the same, in ciphertext bytes
+	HeldBytes         int           // DATA held for every member together, in ciphertext bytes
 	NoticeLifetime    time.Duration // Forget notices waiting for delivery
 	PushLifetime      time.Duration // push registrations
 	PushWindow        time.Duration // the push cap is counted over this span, from a tag's first push
@@ -41,6 +42,7 @@ func DefaultConfig() Config {
 		ReconnectGrace:    10 * time.Second,
 		BufferFrames:      500,
 		BufferBytes:       2 << 20,
+		HeldBytes:         256 << 20,
 		NoticeLifetime:    30 * 24 * time.Hour,
 		PushLifetime:      30 * 24 * time.Hour,
 		PushWindow:        time.Hour,
@@ -117,10 +119,14 @@ type notice struct {
 	age       *list.Element // its place in Hub.noticeAge
 }
 
+// pushRegistration is one push tag's APNs token. Registrations are kept in the order
+// they were last made, which is also their order of expiry.
 type pushRegistration struct {
+	tag         frame.Token
 	apnsToken   []byte
 	environment byte
 	expiresAt   time.Time
+	age         *list.Element // its place in Hub.pushAge
 }
 
 // pushCount counts a push tag's pushes in the window that began with the first of them.
@@ -134,6 +140,7 @@ type Stats struct {
 	Connections    int
 	Rooms          int
 	BytesForwarded uint64
+	HeldBytes      int // ciphertext waiting for a receiver, in every inbox together
 }
 
 // Hub is the relay's whole in-memory state.
@@ -153,8 +160,10 @@ type Hub struct {
 	ended     map[frame.Token]*endedMeet              // by R
 	endedAt   map[frame.Token]map[*endedMeet]struct{} // meet presence token → ended Meets
 	endedAge  *list.List                              // every ended Meet once, in the order they ended
-	pushRegs  map[frame.Token]pushRegistration
+	pushRegs  map[frame.Token]*pushRegistration
+	pushAge   *list.List // every registration once, in the order they were last made
 	pushes    map[frame.Token]pushCount
+	held      int // ciphertext bytes in every inbox together
 	forwarded uint64
 }
 
@@ -173,7 +182,8 @@ func New(cfg Config, limits Limits, now func() time.Time, push Pusher) *Hub {
 		ended:     map[frame.Token]*endedMeet{},
 		endedAt:   map[frame.Token]map[*endedMeet]struct{}{},
 		endedAge:  list.New(),
-		pushRegs:  map[frame.Token]pushRegistration{},
+		pushRegs:  map[frame.Token]*pushRegistration{},
+		pushAge:   list.New(),
 		pushes:    map[frame.Token]pushCount{},
 	}
 }
@@ -236,13 +246,11 @@ func (h *Hub) Handle(c *Conn, f frame.Frame) bool {
 	case frame.Notice:
 		h.notice(c, f)
 	case frame.PushRegister:
-		if _, exists := h.pushRegs[f.Tag]; !exists && len(h.pushRegs) >= h.limits.MaxRegistrations {
-			h.send(c, frame.Error{Value: frame.ErrRateLimited})
-			break
-		}
-		h.pushRegs[f.Tag] = pushRegistration{f.APNsToken, f.Environment, h.now().Add(h.cfg.PushLifetime)}
+		h.registerPush(f)
 	case frame.PushUnregister:
-		delete(h.pushRegs, f.Tag)
+		if reg, ok := h.pushRegs[f.Tag]; ok {
+			h.dropPushReg(reg)
+		}
 	case frame.Ping:
 		h.send(c, frame.Pong{})
 	default:
@@ -320,8 +328,15 @@ func (h *Hub) setSubscriptions(c *Conn, tokens []frame.Token) {
 func (h *Hub) meet(c *Conn, f frame.Meet) {
 	if r, exists := h.rooms[f.Room]; exists {
 		// The initiator reconnecting: the same MEET again rebinds slot 0 (and may
-		// bring a new push tag). Anything else for an existing R is ignored.
-		if f.MAC == r.meetMAC && f.Presence == r.meetPresence {
+		// bring a new push tag). The invited phone knows the same three values from
+		// MEET_IN, but it is subscribed to the Meet's token and the initiator never
+		// is, so a subscribed socket that holds no place in the room is ignored: it
+		// cannot take the initiator's place. A member's socket goes to bind, which
+		// answers the initiator with ROOM_STATE and the joiner with ERROR 3. Anything
+		// else for an existing R is ignored.
+		_, invited := h.subs[f.Presence][c]
+		self, _ := h.memberOf(c, r.id)
+		if f.MAC == r.meetMAC && f.Presence == r.meetPresence && (!invited || self != nil) {
 			h.bind(r, r.members[0], c, f.OwnPushTag)
 		}
 		return
@@ -454,8 +469,9 @@ func (h *Hub) memberOf(c *Conn, room frame.Token) (self, peer *member) {
 // data accepts a member's next DATA, holds it for the peer until the peer confirms it,
 // and confirms it to the sender with STORED. A Seq the relay already holds is answered
 // with STORED again and dropped, so resending is always safe. A Seq that does not follow
-// on, or one that would overfill the peer's inbox, is refused with ERROR 5: the sender
-// keeps it and resends from its last STORED once the peer has caught up.
+// on, or one that would overfill the peer's inbox or the relay's whole store of held
+// DATA, is refused with ERROR 5: the sender keeps it and resends from its last STORED
+// after a short wait and once the peer has caught up.
 func (h *Hub) data(c *Conn, f frame.Data) {
 	from, to := h.memberOf(c, f.Room)
 	switch {
@@ -464,12 +480,14 @@ func (h *Hub) data(c *Conn, f frame.Data) {
 	case f.Seq <= from.stored:
 		h.send(c, frame.Stored{Room: f.Room, Seq: from.stored})
 	case f.Seq != from.stored+1 ||
-		len(to.inbox) >= h.cfg.BufferFrames || to.inboxBytes+len(f.Ciphertext) > h.cfg.BufferBytes:
+		len(to.inbox) >= h.cfg.BufferFrames || to.inboxBytes+len(f.Ciphertext) > h.cfg.BufferBytes ||
+		h.held+len(f.Ciphertext) > h.cfg.HeldBytes:
 		h.send(c, frame.Error{Value: frame.ErrBufferFull, Room: f.Room})
 	default:
 		from.stored = f.Seq
 		to.inbox = append(to.inbox, pending{seq: f.Seq, ciphertext: f.Ciphertext})
 		to.inboxBytes += len(f.Ciphertext)
+		h.held += len(f.Ciphertext)
 		h.send(c, frame.Stored{Room: f.Room, Seq: f.Seq})
 		if to.conn != nil {
 			h.send(to.conn, frame.DataIn{Room: f.Room, Seq: f.Seq, Ciphertext: f.Ciphertext})
@@ -494,6 +512,7 @@ func (h *Hub) received(c *Conn, f frame.Received) {
 	n := 0
 	for n < len(self.inbox) && self.inbox[n].seq <= f.Seq {
 		self.inboxBytes -= len(self.inbox[n].ciphertext)
+		h.held -= len(self.inbox[n].ciphertext)
 		zero(self.inbox[n].ciphertext)
 		n++
 	}
@@ -535,6 +554,7 @@ func (h *Hub) closeRoom(r *room, unanswered bool) {
 		for _, p := range m.inbox {
 			zero(p.ciphertext)
 		}
+		h.held -= m.inboxBytes
 		m.inbox, m.inboxBytes, m.conn = nil, 0, nil
 	}
 	h.unindexWaiting(r)
@@ -672,6 +692,30 @@ func (h *Hub) pushTo(tag frame.Token, now time.Time) bool {
 	return true
 }
 
+// registerPush stores a push tag's APNs token, or refreshes it. Every registration lives
+// equally long from its last PUSH_REGISTER, so the order they were last made is the order
+// they expire. With the store full the oldest gives way: a phone registers again on every
+// connection, so an honest registration that was pushed out comes back by itself.
+func (h *Hub) registerPush(f frame.PushRegister) {
+	expiresAt := h.now().Add(h.cfg.PushLifetime)
+	if reg, ok := h.pushRegs[f.Tag]; ok {
+		reg.apnsToken, reg.environment, reg.expiresAt = f.APNsToken, f.Environment, expiresAt
+		h.pushAge.MoveToBack(reg.age)
+		return
+	}
+	if len(h.pushRegs) >= h.limits.MaxRegistrations && h.pushAge.Len() > 0 {
+		h.dropPushReg(h.pushAge.Front().Value.(*pushRegistration))
+	}
+	reg := &pushRegistration{tag: f.Tag, apnsToken: f.APNsToken, environment: f.Environment, expiresAt: expiresAt}
+	reg.age = h.pushAge.PushBack(reg)
+	h.pushRegs[reg.tag] = reg
+}
+
+func (h *Hub) dropPushReg(reg *pushRegistration) {
+	h.pushAge.Remove(reg.age)
+	delete(h.pushRegs, reg.tag)
+}
+
 // -------------------------------------------------------------------- time
 
 // Tick runs the timers: room expiry, the waiting timeout, pausing members whose socket
@@ -708,10 +752,14 @@ func (h *Hub) Tick() {
 		}
 		h.dropNotice(n)
 	}
-	for tag, reg := range h.pushRegs {
-		if !now.Before(reg.expiresAt) {
-			delete(h.pushRegs, tag)
+	// Push registrations are kept in the order they were last made, which is the order
+	// they expire: only the due ones are looked at.
+	for e := h.pushAge.Front(); e != nil; e = h.pushAge.Front() {
+		reg := e.Value.(*pushRegistration)
+		if now.Before(reg.expiresAt) {
+			break
 		}
+		h.dropPushReg(reg)
 	}
 	// Ended Meets are kept in the order they ended. Each expires a fixed time after its
 	// MEET arrived, which was up to WaitingTimeout before it ended, so this is not quite
@@ -735,7 +783,7 @@ func (h *Hub) Tick() {
 func (h *Hub) Stats() Stats {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return Stats{Connections: len(h.conns), Rooms: len(h.rooms), BytesForwarded: h.forwarded}
+	return Stats{Connections: len(h.conns), Rooms: len(h.rooms), BytesForwarded: h.forwarded, HeldBytes: h.held}
 }
 
 // ----------------------------------------------------------------- helpers

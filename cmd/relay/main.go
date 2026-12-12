@@ -11,6 +11,8 @@
 //	                     (default /var/lib/achatroom/certs); no user data is stored there
 //	RELAY_ACME_EMAIL     optional contact address for Let's Encrypt
 //	RELAY_HEALTH_LISTEN  local-only health endpoint (default 127.0.0.1:8081)
+//	RELAY_MAX_CONNECTIONS sockets served at once (default 5000); more are refused with
+//	                     HTTP 503 until one closes. Raise it with the machine.
 //	RELAY_DEV_LISTEN     development only: plain ws:// on this address, without TLS;
 //	                     refused when RELAY_DOMAIN is set
 //
@@ -33,6 +35,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -86,9 +89,18 @@ func run(ctx context.Context, getenv func(string) string, logger *log.Logger) er
 		logger.Print("push disabled (no APNs key configured)")
 	}
 
+	srvCfg := server.DefaultConfig()
+	if v := getenv("RELAY_MAX_CONNECTIONS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return fmt.Errorf("RELAY_MAX_CONNECTIONS must be a positive number, got %q", v)
+		}
+		srvCfg.MaxConnections = n
+	}
+
 	hub := relay.New(relay.DefaultConfig(), relay.DefaultLimits(), time.Now, pusher)
 	srv := &http.Server{
-		Handler:           server.New(hub, server.DefaultConfig()).Handler(),
+		Handler:           server.New(hub, srvCfg).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		MaxHeaderBytes:    8 << 10,
 		// net/http logs TLS handshake errors with the client's IP address. Discard them.
@@ -207,7 +219,7 @@ func tick(ctx context.Context, hub *relay.Hub, apns *push.APNs, logger *log.Logg
 			hub.Tick()
 		case <-minute.C:
 			s := hub.Stats()
-			line := fmt.Sprintf("connections=%d rooms=%d bytes_forwarded=%d", s.Connections, s.Rooms, s.BytesForwarded)
+			line := fmt.Sprintf("connections=%d rooms=%d held_bytes=%d bytes_forwarded=%d", s.Connections, s.Rooms, s.HeldBytes, s.BytesForwarded)
 			if apns != nil {
 				p := apns.Stats()
 				line += fmt.Sprintf(" pushes_sent=%d pushes_failed=%d pushes_dropped=%d", p.Sent, p.Failed, p.Dropped)

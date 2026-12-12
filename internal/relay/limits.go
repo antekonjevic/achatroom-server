@@ -13,11 +13,12 @@ type Rate struct {
 }
 
 // Limits are counted per connection, never per IP address, so no IP table exists
-// (docs/design.md, section 4). Global caps bound memory that outlives a connection.
+// (docs/design.md, section 4). The global caps here and in Config (HeldBytes) and in the
+// server (connections) bound the relay's memory whatever the number of sockets.
 type Limits struct {
 	Rates            map[byte]Rate // by client frame code; codes without an entry are unlimited
 	MaxNotices       int           // Forget notices stored on the relay at once
-	MaxRegistrations int           // push registrations stored at once
+	MaxRegistrations int           // push registrations stored at once; past it the oldest gives way
 	MaxEndedMeets    int           // Meets nobody answered, kept as ended at once
 }
 
@@ -36,7 +37,7 @@ func DefaultLimits() Limits {
 			frame.CodePing:           {Burst: 10, Per: 10 * time.Second},
 		},
 		MaxNotices:       5000,
-		MaxRegistrations: 1_000_000,
+		MaxRegistrations: 100_000,
 		MaxEndedMeets:    100_000,
 	}
 }

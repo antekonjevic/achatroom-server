@@ -130,6 +130,9 @@ docker run -d --name relay --restart unless-stopped \
 - `RELAY_HEALTH_LISTEN=:8081` listens inside the container; `-p 127.0.0.1:8081:8081`
   makes it reachable only from the host.
 - Leave out all four `APNS_*` settings to run without push.
+- `RELAY_MAX_CONNECTIONS` (default 5,000) is the number of sockets served at once; more
+  are refused with HTTP 503 until one closes. Raise it with the machine: a socket costs
+  the relay well under 100 KB.
 - `achatroom-certs` holds the relay's own TLS certificate and nothing about users.
 
 ## Check that the image is the published source

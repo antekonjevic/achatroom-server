@@ -22,6 +22,16 @@ Include what you found, how to reproduce it, and its impact as you understand it
 
 Reporters are credited in release notes unless they prefer otherwise.
 
+## Independent review
+
+None so far. Nobody outside the project has reviewed the protocol or audited the code. The
+project's own assessment, what was tested and how, and what the design does not protect
+against, is published at
+[achatroom.interesting-projects.com/security.html](https://achatroom.interesting-projects.com/security.html);
+the technical model is `spec/threat-model.md`, and section 10 of `spec/protocol.md` lists
+the open questions. A reviewer who takes any of them up is welcome to report through the
+channel above.
+
 ## Scope
 
 In scope: the ACR1 protocol (`spec/`), the relay, `scripts/install.sh`, and the relay that

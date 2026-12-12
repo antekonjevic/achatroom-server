@@ -47,7 +47,7 @@ contact list or a message.
 | Ended Meets | `R`, and the Meet's presence token | the token, `R` and `meet_mac` of a Meet nobody answered, to send MEET_ENDED_IN to the invited phone | 7,200 s from the MEET, or until the invited phone drops it with CLOSE |
 | Member inbox | `R` + member slot | the peer's DATA (seq, ciphertext), in order | Until the member confirms it with RECEIVED, or the room closes or expires (then zeroed) |
 | Pending notices | presence token | one notice (kind, mac, its distinct tokens), filed under each token | 30 days or until delivered |
-| Push registrations | push tag | APNs token, environment, expiry | 30 days or until unregistered |
+| Push registrations | push tag | APNs token, environment, expiry, kept in the order last registered | 30 days, until unregistered, or until the store is full and this is the oldest |
 | Push counts | push tag | pushes in the hour that began with the first of them | That hour |
 | Rate buckets | connection + frame type | tokens left, last refill | Until the connection closes |
 
@@ -64,6 +64,7 @@ Nothing here survives a restart: stopping the process ends every room.
 | DATA seq | from 1; only the member's next seq (last stored + 1) is accepted | seq 0: ERROR 6, close connection; a repeat: STORED (last), dropped; a gap: ERROR 5 with `R` |
 | APNs device token | up to 100 bytes | ERROR 6, close connection |
 | HELLO | first frame, within 10 s, version 1 | ERROR 6 or ERROR 1, close connection |
+| Connections served at once | 5,000 (`RELAY_MAX_CONNECTIONS`) | HTTP 503 before the WebSocket upgrade |
 | Open rooms per connection | 50 | ERROR 4 |
 | DATA per connection | 20 per second | ERROR 4, frame dropped (ciphertext zeroed), connection stays open |
 | RECEIVED per connection | 20 per second | ERROR 4 with `R`, frame dropped |
@@ -72,18 +73,22 @@ Nothing here survives a restart: stopping the process ends every room.
 | PUSH_REGISTER, PUSH_UNREGISTER per connection | 2,000 per hour each | ERROR 4 |
 | PING per connection | 10 per 10 s | ERROR 4 |
 | Forget notices stored on the relay | 5,000 | ERROR 4 |
-| Push registrations stored on the relay | 1,000,000 | ERROR 4 |
+| Push registrations stored on the relay | 100,000 | the registration last made longest ago is dropped |
 | Ended Meets stored on the relay | 100,000 | the Meet ends without being kept |
 | Pushes per push tag | 60 in an hour that starts with the first of them | later pushes skipped; the Meet or DATA is delivered all the same |
 | Held DATA per member (stored, not yet confirmed) | 500 frames or 2 MB | ERROR 5 with `R` to the sender, frame dropped; the sender keeps it and resends later |
+| Held DATA for every member together | 256 MB | ERROR 5 with `R` to the sender, as above |
 | Room lifetime | 3,600 s from creation | ROOM_STATE closed |
 | Waiting timeout | 300 s | ROOM_STATE closed |
 | Reconnect grace | 10 s | ROOM_STATE peer paused |
 | Idle connection | 60 s without a frame (PING keeps it open) | Close socket |
-| Slow reader | 1,024 frames queued, or a write blocked for 10 s | Close socket |
+| Slow reader | 1,024 frames or 16 MB queued, or a write blocked for 10 s | Close socket |
 
-Rate limits are token buckets per connection and frame type. The three global caps (notices,
-push registrations and ended Meets) bound the memory that outlives a connection.
+Rate limits are token buckets per connection and frame type. They cannot bound memory on
+their own, because an attacker can open more connections and the relay counts nothing per
+address. The caps that hold for everyone together do: connections, held DATA, notices,
+push registrations and ended Meets. Each turns a flood into refused frames or a dropped
+registration instead of a crash that would end every room.
 
 ## 5. Behaviour
 
@@ -92,8 +97,10 @@ push registrations and ended Meets) bound the memory that outlives a connection.
   second HELLO gets ERROR 6 and the socket closes.
 - MEET for an unknown `R` creates the room with the sender as member 1 and stores its push
   tag and the Meet itself. The same MEET again (same presence token, `R` and `meet_mac`)
-  rebinds a reconnecting initiator and may update its push tag; any other MEET for an
-  existing `R` is ignored.
+  rebinds a reconnecting initiator and may update its push tag, unless it comes from a
+  socket that is subscribed to the Meet's token and holds no place in the room: that is
+  the invited phone, which learnt the same three values from MEET_IN, and it is ignored.
+  Any other MEET for an existing `R` is ignored.
 - SUBSCRIBE replaces the connection's token set, then delivers stored Forget notices,
   MEET_IN for rooms still waiting on those tokens, and MEET_ENDED_IN for Meets to those
   tokens that ended unanswered.
@@ -109,7 +116,8 @@ push registrations and ended Meets) bound the memory that outlives a connection.
   per absence: the next push for the room can follow only after that member has bound to
   it again. It holds each DATA until the peer confirms it with RECEIVED (cumulative), then
   zeroes it. A repeated seq gets STORED (last) and is dropped; a gap or a full inbox gets
-  ERROR 5 with `R`. DATA from a non-member or into a waiting room gets ERROR 2 with `R`;
+  ERROR 5 with `R`; so does a DATA that would take the held DATA of every member together
+  over 256 MB. DATA from a non-member or into a waiting room gets ERROR 2 with `R`;
   RECEIVED from a non-member is ignored.
 - CLOSE from anyone who knows `R` closes the room; this is also how a Meet is declined.
 - A waiting room that ends without a decline leaves an ended Meet: after 300 s, or when
@@ -124,9 +132,9 @@ push registrations and ended Meets) bound the memory that outlives a connection.
 - NOTICE is delivered at once if anyone is subscribed to one of its tokens; otherwise it
   is stored once under each distinct token.
 - A ticker every second closes expired and timed-out rooms, pauses members gone for 10 s,
-  and drops expired ended Meets, notices, registrations and push counts. Notices are kept
-  in arrival order and ended Meets in the order they ended, so a tick looks only at the
-  ones that are due, however many are stored. An ended Meet can stay in memory up to
+  and drops expired ended Meets, notices, registrations and push counts. Notices and push
+  registrations are kept in the order they were made and ended Meets in the order they
+  ended, so a tick looks only at the ones that are due, however many are stored. An ended Meet can stay in memory up to
   300 s past its 7,200 s, behind one that ended earlier but was sent later; it is not
   sent in that time.
 - Held DATA and refused ciphertext are byte slices overwritten with zeros before release;
@@ -138,7 +146,10 @@ Push is optional, for the relay's operator and for each user.
 
 - A phone with push on registers a push tag per contact (PUSH_REGISTER: tag, APNs device
   token, environment). The tag is derived from the pairing secret, so the relay cannot
-  tell whose it is. Registrations expire after 30 days.
+  tell whose it is. Registrations expire 30 days after they were last made. The store
+  holds 100,000; when it is full the one last made longest ago gives way, and since a
+  phone registers again on every connection, an honest registration that was pushed out
+  comes back by itself.
 - MEET carries the recipient's push tag and the initiator's own; JOIN carries the joiner's
   own (zeros with push off). So the relay knows whom to notify for a new Meet, and can
   push either member when DATA waits for them. A reconnecting MEET or JOIN may bring a new

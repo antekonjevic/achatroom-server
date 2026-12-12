@@ -12,6 +12,7 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -23,27 +24,32 @@ import (
 // ProtocolVersion is the ACR1 version this relay speaks (HELLO).
 const ProtocolVersion = 1
 
-// Config holds the connection timers.
+// Config holds the connection timers and limits.
 type Config struct {
-	HelloTimeout time.Duration // first frame must arrive within this
-	IdleTimeout  time.Duration // close after this long without any frame
-	WriteTimeout time.Duration // per outgoing frame
-	SendQueue    int           // frames queued per connection before it counts as slow
+	HelloTimeout   time.Duration // first frame must arrive within this
+	IdleTimeout    time.Duration // close after this long without any frame
+	WriteTimeout   time.Duration // per outgoing frame
+	SendQueue      int           // frames queued per connection before it counts as slow
+	SendQueueBytes int           // the same, in bytes; 0 means no byte limit
+	MaxConnections int           // sockets served at once; more are refused before the upgrade. 0 means no limit
 }
 
 func DefaultConfig() Config {
 	return Config{
-		HelloTimeout: 10 * time.Second,
-		IdleTimeout:  60 * time.Second,
-		WriteTimeout: 10 * time.Second,
-		SendQueue:    1024,
+		HelloTimeout:   10 * time.Second,
+		IdleTimeout:    60 * time.Second,
+		WriteTimeout:   10 * time.Second,
+		SendQueue:      1024,
+		SendQueueBytes: 16 << 20,
+		MaxConnections: 5000,
 	}
 }
 
 // Server serves the relay's WebSocket endpoint.
 type Server struct {
-	hub *relay.Hub
-	cfg Config
+	hub    *relay.Hub
+	cfg    Config
+	active atomic.Int64 // sockets being served, counted from before the upgrade
 }
 
 func New(hub *relay.Hub, cfg Config) *Server { return &Server{hub: hub, cfg: cfg} }
@@ -56,6 +62,15 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
+	// The cap on sockets bounds memory however many clients arrive; limits per socket
+	// cannot, and the relay keeps no table of addresses to count by. A refused client
+	// gets a plain 503 and tries again later with its usual backoff.
+	if s.active.Add(1) > int64(s.cfg.MaxConnections) && s.cfg.MaxConnections > 0 {
+		s.active.Add(-1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	defer s.active.Add(-1)
 	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
 		return // Accept already wrote the HTTP error
@@ -139,6 +154,7 @@ type client struct {
 	ws       *websocket.Conn
 	cfg      Config
 	queue    chan []byte
+	queued   atomic.Int64 // bytes in queue
 	stop     chan struct{}
 	finished chan struct{}
 	once     sync.Once
@@ -155,17 +171,24 @@ func newClient(ws *websocket.Conn, cfg Config) *client {
 	}
 }
 
-// Send queues a frame without blocking; false means the client is closing or too slow.
+// Send queues a frame without blocking; false means the client is closing or too slow:
+// too many frames queued, or too many bytes.
 func (c *client) Send(b []byte) bool {
 	select {
 	case <-c.stop:
 		return false
 	default:
 	}
+	n := int64(len(b))
+	if limit := int64(c.cfg.SendQueueBytes); limit > 0 && c.queued.Add(n) > limit {
+		c.queued.Add(-n)
+		return false
+	}
 	select {
 	case c.queue <- b:
 		return true
 	default:
+		c.queued.Add(-n)
 		return false
 	}
 }
@@ -216,6 +239,7 @@ func (c *client) writeLoop(ctx context.Context) {
 
 // write sends one frame and then overwrites it: outgoing frames carry ciphertext.
 func (c *client) write(ctx context.Context, b []byte) bool {
+	c.queued.Add(-int64(len(b)))
 	defer clear(b)
 	wctx, cancel := context.WithTimeout(ctx, c.cfg.WriteTimeout)
 	defer cancel()
@@ -227,6 +251,7 @@ func (c *client) drop() {
 	for {
 		select {
 		case b := <-c.queue:
+			c.queued.Add(-int64(len(b)))
 			clear(b)
 		default:
 			return

@@ -295,11 +295,25 @@ func TestDisconnectDetachesFromTheHub(t *testing.T) {
 func TestSlowReaderIsDisconnected(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.SendQueue = 4
+	floodSlowReader(t, cfg)
+}
+
+// The queue is bounded in bytes as well as frames: a few large frames count as much as
+// many small ones.
+func TestSlowReaderIsDisconnectedByQueuedBytes(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.SendQueue = 1 << 20
+	cfg.SendQueueBytes = 100_000
+	floodSlowReader(t, cfg)
+}
+
+func floodSlowReader(t *testing.T, cfg Config) {
+	t.Helper()
 	cfg.WriteTimeout = 200 * time.Millisecond
-	// With the default DATA rate and inbox limit the relay stops forwarding after about
-	// 2 MiB. Linux socket buffers hold that much, so Ben would never look slow; lift both.
+	// With the default DATA rate and inbox limits the relay stops forwarding after about
+	// 2 MiB. Linux socket buffers hold that much, so Ben would never look slow; lift them.
 	hubCfg := relay.DefaultConfig()
-	hubCfg.BufferFrames, hubCfg.BufferBytes = 1<<20, 1<<30
+	hubCfg.BufferFrames, hubCfg.BufferBytes, hubCfg.HeldBytes = 1<<20, 1<<30, 1<<30
 	limits := relay.DefaultLimits()
 	limits.Rates = nil
 	e := startWith(t, cfg, hubCfg, limits)
@@ -325,5 +339,41 @@ func TestSlowReaderIsDisconnected(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		_ = ana.ws.Write(ctx, websocket.MessageBinary, frame.Data{Room: room, Seq: seq, Ciphertext: big}.Encode())
 		cancel()
+	}
+}
+
+// The cap on sockets is the one limit that holds however many clients arrive, since the
+// relay counts nothing per address. A refused client gets 503 before the upgrade.
+func TestConnectionsAreCapped(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MaxConnections = 2
+	e := start(t, cfg)
+	a, b := e.hello(), e.hello()
+	a.send(frame.Ping{})
+	a.recv()
+	b.send(frame.Ping{})
+	b.recv()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if ws, _, err := websocket.Dial(ctx, e.url, nil); err == nil {
+		ws.CloseNow()
+		t.Fatal("a third connection was accepted")
+	}
+	// Once one has gone, the next is served.
+	a.ws.CloseNow()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		dctx, dcancel := context.WithTimeout(context.Background(), time.Second)
+		ws, _, err := websocket.Dial(dctx, e.url, nil)
+		dcancel()
+		if err == nil {
+			ws.CloseNow()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no connection accepted after one closed")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

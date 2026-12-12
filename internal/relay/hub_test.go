@@ -108,9 +108,13 @@ func noRates() Limits {
 }
 
 func newFixtureWith(t *testing.T, limits Limits) *fixture {
+	return newFixtureCfg(t, DefaultConfig(), limits)
+}
+
+func newFixtureCfg(t *testing.T, cfg Config, limits Limits) *fixture {
 	c := &clock{t: time.Unix(1_795_012_345, 0)}
 	p := &pusher{}
-	return &fixture{t: t, clock: c, push: p, hub: New(DefaultConfig(), limits, c.now, p)}
+	return &fixture{t: t, clock: c, push: p, hub: New(cfg, limits, c.now, p)}
 }
 
 func (fx *fixture) connect(name string) (*client, *Conn) {
@@ -1256,4 +1260,99 @@ func TestNothingIsSentToAClosingClient(t *testing.T) {
 	ben.full = false
 	fx.handle(anaC, frame.Data{Room: roomR, Seq: 2, Ciphertext: ct(2, 48)})
 	ben.none()
+}
+
+// ------------------------------------------------------------- global caps
+
+// The invited phone knows presence, R and meet_mac from MEET_IN, which is all a
+// reconnecting MEET carries. It is subscribed to the Meet's token and the initiator never
+// is, so a subscribed socket cannot take the initiator's place.
+func TestInvitedPhoneCannotTakeTheInitiatorsPlace(t *testing.T) {
+	fx := newFixture(t)
+	ana, anaC := fx.connect("ana")
+	ben, benC := fx.connect("ben")
+	fx.handle(benC, frame.Subscribe{Tokens: []frame.Token{presenceBen}})
+	fx.handle(anaC, meetFrame())
+	ana.state(roomR, frame.StateWaiting)
+	ben.next() // MEET_IN
+
+	replay := meetFrame()
+	replay.RecipientPushTag, replay.OwnPushTag = frame.Zero, frame.Zero
+	fx.handle(benC, replay)
+	ben.none()
+	ana.none()
+	if fx.hub.rooms[roomR].members[0].conn != anaC {
+		t.Fatal("the invited phone took the initiator's place")
+	}
+	// A second subscribed socket is refused too; the initiator's new socket, which is
+	// not subscribed, still rebinds.
+	ben2, ben2C := fx.connect("ben again")
+	fx.handle(ben2C, frame.Subscribe{Tokens: []frame.Token{presenceBen}})
+	ben2.next() // MEET_IN for the room that waits
+	fx.handle(ben2C, replay)
+	ben2.none()
+	ana2, ana2C := fx.connect("ana again")
+	fx.handle(ana2C, meetFrame())
+	ana2.state(roomR, frame.StateWaiting)
+	if fx.hub.rooms[roomR].members[0].conn != ana2C {
+		t.Fatal("the initiator could not reconnect")
+	}
+}
+
+// Held DATA is capped for everyone together, not only per inbox, so that many rooms
+// with absent receivers cannot exhaust memory. A refused DATA gets ERROR 5 like a full
+// inbox; the sender resends after a wait, and space returns as receivers confirm or rooms
+// close.
+func TestHeldDataIsCappedForEveryone(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.HeldBytes = 100
+	fx := newFixtureCfg(t, cfg, noRates())
+	ana, anaC, _, benC := fx.openRoom()
+	fx.hub.Detach(benC)
+	fx.send(ana, anaC, 1, ct(1, 48))
+	fx.send(ana, anaC, 2, ct(2, 48))
+	fx.handle(anaC, frame.Data{Room: roomR, Seq: 3, Ciphertext: ct(3, 48)})
+	ana.err(frame.ErrBufferFull, roomR)
+	if fx.hub.Stats().HeldBytes != 96 {
+		t.Fatalf("held %d bytes", fx.hub.Stats().HeldBytes)
+	}
+	// Ben comes back, takes what waited and confirms it: the cap has room again.
+	ben, benC := fx.connect("ben again")
+	fx.handle(benC, frame.Join{Room: roomR})
+	ben.data(roomR, 1, ct(1, 48))
+	ben.data(roomR, 2, ct(2, 48))
+	ben.state(roomR, frame.StateOpen)
+	ana.state(roomR, frame.StateOpen)
+	fx.handle(benC, frame.Received{Room: roomR, Seq: 2})
+	if fx.hub.Stats().HeldBytes != 0 {
+		t.Fatalf("held %d bytes after RECEIVED", fx.hub.Stats().HeldBytes)
+	}
+	fx.send(ana, anaC, 3, ct(3, 48))
+	ben.data(roomR, 3, ct(3, 48))
+	// Closing the room frees what it held.
+	fx.handle(anaC, frame.Close{Room: roomR})
+	if fx.hub.Stats().HeldBytes != 0 {
+		t.Fatalf("held %d bytes after CLOSE", fx.hub.Stats().HeldBytes)
+	}
+}
+
+func TestPushRegistrationsExpireInTheOrderTheyWereMade(t *testing.T) {
+	fx := newFixture(t)
+	_, c := fx.connect("c")
+	fx.handle(c, frame.PushRegister{Tag: tk(1), Environment: 1, APNsToken: []byte{1}})
+	fx.tick(time.Hour)
+	fx.handle(c, frame.PushRegister{Tag: tk(2), Environment: 1, APNsToken: []byte{2}})
+	fx.tick(time.Hour)
+	fx.handle(c, frame.PushRegister{Tag: tk(1), Environment: 1, APNsToken: []byte{1}}) // renewed: now the youngest
+	fx.tick(fx.hub.cfg.PushLifetime - time.Hour)                                       // tag 2 is now one lifetime old
+	if _, ok := fx.hub.pushRegs[tk(2)]; ok {
+		t.Fatal("the older registration was kept past its lifetime")
+	}
+	if _, ok := fx.hub.pushRegs[tk(1)]; !ok {
+		t.Fatal("the renewed registration expired with its first lifetime")
+	}
+	fx.tick(time.Hour)
+	if len(fx.hub.pushRegs) != 0 || fx.hub.pushAge.Len() != 0 {
+		t.Fatal("registrations kept past their lifetime")
+	}
 }

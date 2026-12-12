@@ -52,6 +52,7 @@ func FuzzHub(f *testing.F) {
 		cfg.MaxRoomsPerClient = 2
 		cfg.BufferFrames = 3
 		cfg.BufferBytes = 600
+		cfg.HeldBytes = 1000
 		limits := DefaultLimits()
 		limits.MaxNotices = 3
 		limits.MaxRegistrations = 2
@@ -265,8 +266,42 @@ func checkHub(t *testing.T, h *Hub) {
 		}
 		last = n.expiresAt
 	}
-	if len(h.pushRegs) > h.limits.MaxRegistrations {
-		t.Fatalf("%d push registrations", len(h.pushRegs))
+	// Push registrations: one per tag, each once in the order of last registration,
+	// which is their order of expiry, never more than the cap.
+	if len(h.pushRegs) != h.pushAge.Len() || len(h.pushRegs) > h.limits.MaxRegistrations {
+		t.Fatalf("%d push registrations, %d in order", len(h.pushRegs), h.pushAge.Len())
+	}
+	last = time.Time{}
+	for e := h.pushAge.Front(); e != nil; e = e.Next() {
+		reg := e.Value.(*pushRegistration)
+		if h.pushRegs[reg.tag] != reg || reg.age != e {
+			t.Fatal("the registration order holds a registration that is not stored")
+		}
+		if reg.expiresAt.Before(last) {
+			t.Fatal("registrations are not kept oldest first")
+		}
+		last = reg.expiresAt
+	}
+	// Held DATA: the total equals the sum of the inboxes, which equal their frames, and
+	// never passes the cap.
+	held := 0
+	for _, r := range h.rooms {
+		for _, m := range r.members {
+			if m == nil {
+				continue
+			}
+			bytes := 0
+			for _, p := range m.inbox {
+				bytes += len(p.ciphertext)
+			}
+			if bytes != m.inboxBytes {
+				t.Fatalf("inbox holds %d bytes, counted %d", bytes, m.inboxBytes)
+			}
+			held += bytes
+		}
+	}
+	if held != h.held || h.held > h.cfg.HeldBytes {
+		t.Fatalf("held %d bytes, counted %d, cap %d", h.held, held, h.cfg.HeldBytes)
 	}
 	// An ended Meet is filed once by R, once under its token and once in the order of
 	// ending, and its R is no longer a room.

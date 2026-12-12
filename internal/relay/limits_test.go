@@ -122,21 +122,31 @@ func TestStoredNoticesAreCapped(t *testing.T) {
 	ana.none()
 }
 
-func TestPushRegistrationsAreCapped(t *testing.T) {
+// With the store full, the registration last made longest ago gives way: a flood of
+// registrations pushes out honest ones, which come back when those phones next connect,
+// instead of refusing every new registration for 30 days.
+func TestPushRegistrationsEvictTheOldest(t *testing.T) {
 	limits := noRates()
 	limits.MaxRegistrations = 2
 	fx := newFixtureWith(t, limits)
 	c, conn := fx.connect("c")
 	reg := func(b byte) { fx.handle(conn, frame.PushRegister{Tag: tk(b), Environment: 1, APNsToken: []byte{b}}) }
+	has := func(b byte) bool { _, ok := fx.hub.pushRegs[tk(b)]; return ok }
 	reg(1)
+	fx.tick(time.Second)
 	reg(2)
-	reg(1) // renewing an existing registration is always allowed
+	fx.tick(time.Second)
+	reg(1) // renewed: 2 is now the oldest
+	reg(3) // full: 2 gives way
 	c.none()
-	reg(3)
-	c.err(frame.ErrRateLimited, frame.Zero)
-	fx.handle(conn, frame.PushUnregister{Tag: tk(2)})
-	reg(3)
-	c.none()
+	if has(2) || !has(1) || !has(3) || fx.hub.pushAge.Len() != 2 {
+		t.Fatalf("kept 1:%v 2:%v 3:%v, %d in order", has(1), has(2), has(3), fx.hub.pushAge.Len())
+	}
+	fx.handle(conn, frame.PushUnregister{Tag: tk(1)})
+	reg(4)
+	if has(1) || !has(3) || !has(4) {
+		t.Fatal("unregistering did not make room without an eviction")
+	}
 }
 
 // Found by FuzzHub: a token listed twice filed the notice twice, so delivering it

@@ -1,8 +1,10 @@
 # ACR1 — A Chat Room protocol, version 1
 
-Status: draft for external cryptographic review. Every value below is reproduced by
-`spec/reference/python/acr1.py` and independently by `spec/reference/go/acr1.go`;
-both are checked against `spec/test-vectors/acr1.json`.
+Status: final. Version 1 is the protocol the published app and relay 1.0.0 speak; a
+change that older phones could not follow would be version 2. It has not had an
+independent cryptographic review (section 10 lists the open questions). Every value below
+is reproduced by `spec/reference/python/acr1.py` and independently by
+`spec/reference/go/acr1.go`; both are checked against `spec/test-vectors/acr1.json`.
 
 Notation: `‖` is concatenation. Strings are ASCII without terminators. Integers are
 big-endian unless stated. `HKDF(ikm, info)` is HKDF-SHA256 (RFC 5869) with an empty
@@ -196,15 +198,20 @@ keeps it open. A phone that cannot keep up with its frames is disconnected.
 | DATA ciphertext | at least 16 bytes | ERROR 6, socket closes |
 | `seq` in DATA, DATA_IN, RECEIVED, STORED | at least 1 | ERROR 6, socket closes |
 | APNs device token | up to 100 bytes | ERROR 6, socket closes |
+| Sockets served at once | 5,000 (the operator may raise it) | the WebSocket upgrade is refused with HTTP 503; the phone retries with its usual backoff |
 | Rooms per socket | 50 | ERROR 4 |
 | DATA held for one member until it confirms them | 500 frames or 2 MB | ERROR 5 to the sender |
+| DATA held for every member together | 256 MB | ERROR 5 to the sender |
 | Frames per socket: DATA 20/s; RECEIVED 20/s; MEET, JOIN, CLOSE 30/min; NOTICE, SUBSCRIBE 10/min; PUSH_REGISTER and PUSH_UNREGISTER 2,000/h; PING 10 per 10 s | token buckets | ERROR 4; the frame is dropped, the socket stays open |
 | Forget notices stored on the relay | 5,000 | ERROR 4 |
-| Push registrations stored on the relay | 1,000,000 | ERROR 4 |
+| Push registrations stored on the relay | 100,000 | the registration last made longest ago is dropped; phones register again on every connection |
 | Ended Meets stored on the relay | 100,000 | the Meet ends without being kept |
 | Pushes per push tag | 60 in an hour that starts with the first of them | later pushes are skipped; the Meet or DATA is delivered all the same, and its sender is told nothing |
 
-Rates are counted per socket, never per IP address; the relay keeps no address table.
+Rates are counted per socket, never per IP address; the relay keeps no address table. The
+caps on sockets, on held DATA for everyone, on notices, on push registrations and on ended
+Meets bound the relay's memory however many sockets take part; a phone that cannot keep up
+with its frames (1,024 frames or 16 MB queued) is disconnected.
 
 ## 8. Room lifecycle
 
@@ -226,22 +233,27 @@ networks), and anything written into it is lost; the Noise session cannot skip a
 - Each member numbers its DATA in a room 1, 2, 3… (`seq`). The relay accepts only the next
   number, holds the DATA for the peer, and answers STORED(R, seq). A seq it already holds
   gets STORED again and is dropped, so resending is always safe. A seq that does not
-  follow on, or one that would take the peer's held DATA over 500 frames or 2 MB, gets
-  ERROR 5 and is dropped; nothing overtakes a refused DATA.
+  follow on, or one that would take the peer's held DATA over 500 frames or 2 MB, or the
+  relay's held DATA for everyone over 256 MB, gets ERROR 5 and is dropped; nothing
+  overtakes a refused DATA.
 - The relay delivers held DATA as DATA_IN with the sender's seq, and keeps it until the
   receiver confirms with RECEIVED(R, seq), which covers every seq up to that one.
   RECEIVED from a socket that holds no place in R is ignored without an answer.
 - A phone keeps each DATA it sent until STORED covers it, and resends, in order, all it
-  holds after the last STORED: whenever it rebinds, and after ERROR 5 once the peer is
-  back (ROOM_STATE open after paused).
+  holds after the last STORED: whenever it rebinds, and after ERROR 5 both after a short
+  wait and once the peer is back (ROOM_STATE open after paused), since the refusal may be
+  the relay's own limit rather than the peer's inbox.
 - A phone takes in DATA_IN only with the next seq it expects. A seq it already took in
   is a repeat after a reconnect: it confirms it again and drops it. A gap means the relay
   broke the rules: the phone closes the room.
 
 Reconnecting: the initiator sends its original MEET again, unchanged except that its own
 push tag may differ (zeros keep the stored one). The relay rebinds the initiator only if
-presence, R and `meet_mac` match the stored Meet; any other MEET for an existing R is
-ignored. The joiner sends JOIN again. A rebinding socket takes the member's place at once,
+presence, R and `meet_mac` match the stored Meet and the socket is not subscribed to the
+Meet's token: the invited phone knows those three values from MEET_IN and is always
+subscribed to that token, while the initiator never subscribes to a token it sends to
+(section 4), so the invited phone cannot take the initiator's place. Any other MEET for an
+existing R is ignored. The joiner sends JOIN again. A rebinding socket takes the member's place at once,
 even while the old socket still looks open: only the two members know R. The old socket
 keeps no place in the room (its DATA gets ERROR 2). One socket never holds both places:
 a JOIN from the initiator's socket, or the initiator's MEET from the joiner's, gets
@@ -294,7 +306,10 @@ reconnecting joiner can land in the new waiting room the initiator's MEET just m
 - It cannot read messages, forge MEET or NOTICE, or join a room. It can drop traffic or
   close rooms (denial of service).
 
-## 10. Open items for reviewers
+## 10. Open questions
+
+These are the questions the project would put to an independent reviewer. None has been
+settled by one; the design ships with the choices below as they stand.
 
 1. Is a per-direction static `forget_mac` acceptable, given its only effect is deleting a
    contact that the sender already deleted?
@@ -306,9 +321,10 @@ reconnecting joiner can land in the new waiting room the initiator's MEET just m
    want to can photograph their codes and pair remotely. Strangers still cannot add anyone
    without that person's cooperation. Is there a cheap way to raise the bar further?
 
-## 11. Changes in this draft
+## 11. Changes since the first draft
 
-Nothing has shipped, so the protocol version stays 1.
+All of these were made between the first draft (2026-12-04) and the first release used
+by the published app, so they are all part of version 1.
 
 1. MEET carries the initiator's own push tag (frame now 161 bytes), so the initiator can
    be pushed when DATA waits for them.
@@ -338,3 +354,11 @@ Nothing has shipped, so the protocol version stays 1.
 13. Pushes follow requests: one per Meet and one per absence of a room member, at most
     60 an hour per push tag (section 7.1). Before, one per 5 minutes per push tag, which
     dropped the alert for a second Meet.
+14. The reconnecting MEET is refused from a socket subscribed to the Meet's token
+    (section 8). Before, the invited phone could replay the MEET it was sent and take the
+    initiator's place in the room.
+15. Limits that hold for everyone together (section 7.1): sockets served at once, DATA
+    held in all inboxes, and a push-registration store that drops its oldest entry instead
+    of refusing new ones. Before, every limit but three was per socket, so memory grew
+    with the number of sockets an attacker opened, and a full registration store refused
+    honest phones for 30 days.

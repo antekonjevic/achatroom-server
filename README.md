@@ -9,8 +9,12 @@ service works, to run a relay of your own, or to implement the protocol. The iPh
 is a separate product, sold on the App Store; its source is not public. A setting that
 points the app at a relay you run yourself is planned.
 
-> **Status: pre-release.** The protocol is a draft that has not yet had an independent
-> cryptographic review, and nothing here has been audited. Do not rely on it yet.
+> **Status.** Protocol version 1 is final and is what the published app speaks; the relay
+> is released as 1.0.0. Nobody outside the project has reviewed the protocol or audited
+> the code. What the project has checked itself, and how, is set out at
+> [achatroom.interesting-projects.com/security.html](https://achatroom.interesting-projects.com/security.html);
+> the technical side is in `spec/threat-model.md` and `docs/design.md`. Section 10 of the
+> spec lists the questions still open. `CHANGELOG.md` lists the releases.
 
 | Path | What |
 |---|---|
