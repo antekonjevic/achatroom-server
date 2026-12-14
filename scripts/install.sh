@@ -20,6 +20,8 @@ COMPOSE_FILE=$CONFIG_DIR/compose.yaml
 SECRETS_DIR=$CONFIG_DIR/secrets
 APNS_KEY_DEST=$SECRETS_DIR/apns.p8
 RELAY_UID=65532 # the image's "nonroot" user
+MONITOR_BIN=/usr/local/sbin/achatroom-monitor
+MONITOR_UNIT=/etc/systemd/system/achatroom-monitor
 LOG=/var/log/achatroom-install.log # what the package manager printed; nothing else
 DEFAULT_IMAGE_REPO=ghcr.io/antekonjevic/achatroom-relay
 
@@ -43,6 +45,11 @@ Push notifications (all four the first time; later runs keep them):
   --apns-team-id ID      the Apple Developer team ID
   --apns-topic BUNDLE    the app's bundle identifier
   --no-push              turn push off and delete the stored key
+
+Monitoring (needs monitor.sh next to this script):
+  --heartbeat-url URL    every 5 minutes, check this server and report to this
+                         heartbeat URL (https://.../ping/<token>); see monitor.sh
+  --no-heartbeat         stop the checks and forget the URLs
 
 Host:
   --reboot-time HH:MM    reboot at this time, in the server's time zone, after a
@@ -77,11 +84,12 @@ parse_args() {
 	DOMAIN="" VERSION="" IMAGE="" IMAGE_REPO="" EMAIL=""
 	APNS_KEY_SRC="" APNS_KEY_ID="" APNS_TEAM_ID="" APNS_TOPIC="" NO_PUSH=0
 	REBOOT_TIME="" AUTO_REBOOT="" SKIP_DNS_CHECK=0
+	HEARTBEAT_URL="" MODERATION_URL="" NO_HEARTBEAT=0
 
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--domain | --version | --image | --image-repo | --email | --apns-key | \
-			--apns-key-id | --apns-team-id | --apns-topic | --reboot-time)
+			--apns-key-id | --apns-team-id | --apns-topic | --reboot-time | --heartbeat-url)
 			[ $# -ge 2 ] || die "$1 needs a value"
 			case "$1" in
 			--domain) DOMAIN=$2 ;;
@@ -94,12 +102,14 @@ parse_args() {
 			--apns-team-id) APNS_TEAM_ID=$2 ;;
 			--apns-topic) APNS_TOPIC=$2 ;;
 			--reboot-time) REBOOT_TIME=$2 ;;
+			--heartbeat-url) HEARTBEAT_URL=$2 ;;
 			esac
 			shift 2
 			;;
 		--no-push) NO_PUSH=1 && shift ;;
 		--no-auto-reboot) AUTO_REBOOT=no && shift ;;
 		--skip-dns-check) SKIP_DNS_CHECK=1 && shift ;;
+		--no-heartbeat) NO_HEARTBEAT=1 && shift ;;
 		-h | --help) usage && exit 0 ;;
 		*) die "unknown option: $1" "Run install.sh --help for the options." ;;
 		esac
@@ -119,6 +129,8 @@ settle_config() {
 	[ -z "$IMAGE" ] || [ -z "$VERSION" ] || die "give --version or --image, not both"
 	[ -z "$REBOOT_TIME" ] || [ -z "$AUTO_REBOOT" ] || die "give --reboot-time or --no-auto-reboot, not both"
 	[ -z "$REBOOT_TIME" ] || AUTO_REBOOT=yes
+	[ "$NO_HEARTBEAT" = 0 ] || [ -z "$HEARTBEAT_URL$MODERATION_URL" ] ||
+		die "give --heartbeat-url (or --moderation-url) or --no-heartbeat, not both"
 
 	# What this run was not given comes from the previous run.
 	DOMAIN=$(printf '%s' "${DOMAIN:-$(saved RELAY_DOMAIN)}" | tr '[:upper:]' '[:lower:]')
@@ -129,6 +141,10 @@ settle_config() {
 	REBOOT_TIME=${REBOOT_TIME:-04:00}
 	AUTO_REBOOT=${AUTO_REBOOT:-$(saved HOST_AUTO_REBOOT)}
 	AUTO_REBOOT=${AUTO_REBOOT:-yes}
+	if [ "$NO_HEARTBEAT" = 0 ]; then
+		HEARTBEAT_URL=${HEARTBEAT_URL:-$(saved HEARTBEAT_URL)}
+		MODERATION_URL=${MODERATION_URL:-$(saved MODERATION_URL)}
+	fi
 	if [ "$NO_PUSH" = 0 ]; then
 		APNS_KEY_ID=${APNS_KEY_ID:-$(saved APNS_KEY_ID)}
 		APNS_TEAM_ID=${APNS_TEAM_ID:-$(saved APNS_TEAM_ID)}
@@ -161,6 +177,15 @@ settle_config() {
 		die "--email does not look like an address: $EMAIL"
 	matches "$REBOOT_TIME" '^([01][0-9]|2[0-3]):[0-5][0-9]$' ||
 		die "--reboot-time must be HH:MM (24-hour), got: $REBOOT_TIME"
+	local url
+	for url in "$HEARTBEAT_URL" "$MODERATION_URL"; do
+		[ -z "$url" ] || matches "$url" '^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~-]+)+$' ||
+			die "a heartbeat URL must be https://, such as https://status.example.org/ping/<token>; got: $url"
+	done
+	[ -z "$MODERATION_URL" ] || [ -n "$HEARTBEAT_URL" ] || die "--moderation-url needs --heartbeat-url too"
+	MONITOR_SRC=$(dirname "${BASH_SOURCE[0]}")/monitor.sh
+	[ -z "$HEARTBEAT_URL" ] || [ -f "$MONITOR_SRC" ] ||
+		die "--heartbeat-url needs monitor.sh next to install.sh; download it from the same place."
 
 	PUSH=no
 	if [ -n "$APNS_KEY_SRC$APNS_KEY_ID$APNS_TEAM_ID$APNS_TOPIC" ]; then
@@ -398,6 +423,7 @@ APNS_TEAM_ID=$APNS_TEAM_ID
 APNS_TOPIC=$APNS_TOPIC
 HOST_AUTO_REBOOT=$AUTO_REBOOT
 HOST_REBOOT_TIME=$REBOOT_TIME
+HEARTBEAT_URL=$HEARTBEAT_URL
 EOF
 	chmod 0600 "$tmp"
 	mv "$tmp" "$ENV_FILE"
@@ -503,6 +529,55 @@ verify_tls() {
 		"The relay is running. Once DNS points at it, check with: curl -v https://$DOMAIN/v1"
 }
 
+# Checks this server every 5 minutes and reports to the heartbeat URL (monitor.sh).
+setup_monitor() {
+	if [ -z "$HEARTBEAT_URL" ]; then
+		if [ -e "$MONITOR_UNIT.timer" ]; then
+			say "Stopping the monitor"
+			systemctl disable --now achatroom-monitor.timer >>"$LOG" 2>&1 || true
+			rm -f "$MONITOR_UNIT.timer" "$MONITOR_UNIT.service" "$MONITOR_BIN"
+			systemctl daemon-reload
+			note "no checks are sent any more"
+		fi
+		return
+	fi
+	say "Setting up the monitor"
+	install -m 0755 "$MONITOR_SRC" "$MONITOR_BIN"
+	cat >"$MONITOR_UNIT.service" <<EOF
+# Written by the A Chat Room relay's install.sh.
+[Unit]
+Description=A Chat Room relay: check this server and report to the heartbeat URL
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=$MONITOR_BIN
+EOF
+	cat >"$MONITOR_UNIT.timer" <<'EOF'
+# Written by the A Chat Room relay's install.sh.
+[Unit]
+Description=A Chat Room relay: run the monitor every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+EOF
+	systemctl daemon-reload
+	systemctl enable achatroom-monitor.timer >>"$LOG" 2>&1
+	systemctl restart achatroom-monitor.timer
+	# The relay has just (re)started: let its first counter line appear.
+	note "first check in a minute and a half..."
+	sleep 90
+	local result
+	result=$("$MONITOR_BIN" 2>&1) || true
+	note "first check: $result"
+	note "it runs every 5 minutes; its output: journalctl -u achatroom-monitor"
+}
+
 summary() {
 	cat <<EOF
 
@@ -512,6 +587,7 @@ The relay is up.
   Release    ${VERSION:-(pinned by digest)}
   Image      $IMAGE
   Push       $([ "$PUSH" = yes ] && printf 'on (topic %s)' "$APNS_TOPIC" || printf 'off; add it with the --apns-* options')
+  Monitor    $([ -n "$HEARTBEAT_URL" ] && printf 'every 5 minutes, to the heartbeat URL' || printf 'off; add it with --heartbeat-url')
   Settings   $CONFIG_DIR (.env, compose.yaml)
   Output     cd $CONFIG_DIR && docker compose logs -f
   Upgrade    run this script again with --version vX.Y.Z (open rooms end)
@@ -534,6 +610,7 @@ main() {
 	write_config
 	start_relay
 	verify_tls
+	setup_monitor
 	summary
 }
 

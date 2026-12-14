@@ -19,6 +19,11 @@ The relay therefore sees connections, tokens that change every hour, the timing 
 padded size of ciphertext, and (with push on) push tags. It never sees a key, a name, a
 contact list or a message.
 
+Abuse reports and the ban list do not pass through the relay. The app sends a report,
+which holds the messages the reporter chose, to a separate report service on its own
+server, and downloads the signed ban list from there. The relay has no part in either and
+holds nothing that would tie a report to a room.
+
 | Package | What it holds |
 |---|---|
 | `cmd/relay` | Configuration from the environment, TLS with its own certificate, the health endpoint, the once-a-second ticker |
@@ -176,8 +181,12 @@ Push is optional, for the relay's operator and for each user.
   errors without any token, `R` or address.
 - Never logged: IP addresses, tokens, `R` values, push tokens, per-connection timestamps,
   user agents.
-- Monitoring is an uptime check on `/health` from the host itself plus the aggregate
-  counters. No APM or tracing agents.
+- Monitoring is `scripts/monitor.sh`, run every 5 minutes on the host: it checks
+  `/health`, the container, the latest counter line against the limits, the disks and a
+  pending reboot, and reports to a heartbeat monitor, which raises the alarm when the
+  reports stop or fail. A failure report is one line built from aggregate counters. An
+  outside uptime check of `wss://<host>/v1` (a plain GET answers 426) completes it. No
+  APM or tracing agents.
 
 ## 8. Deployment
 

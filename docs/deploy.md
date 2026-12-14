@@ -56,6 +56,37 @@ Less common options: `--email` gives Let's Encrypt a contact address, `--image` 
 one exact image digest instead of resolving a release tag, and `--skip-dns-check` is
 for a server behind NAT, which does not hold its public address itself.
 
+### Monitoring
+
+`scripts/monitor.sh` checks the server every 5 minutes and reports to a heartbeat
+monitor: any service that gives each server a secret ping URL, takes a GET when all is
+well and a POST to the URL followed by `/fail`, with a one-line reason, when it is not,
+and raises the alarm when the pings stop. It checks:
+
+- the relay's container is running and `/health` answers `ok`;
+- a counter line in the last 3 minutes;
+- connections under 80 % of `RELAY_MAX_CONNECTIONS` and held ciphertext under 80 % of
+  256 MB;
+- over 15 minutes, pushes not mostly failing and none dropped;
+- disks under 80 %, and no security update waiting more than 26 hours for its reboot.
+
+The reason it sends is built from the aggregate counters and the host's state, never an
+address or a token. Download it next to `install.sh`, then:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/antekonjevic/achatroom-server/main/scripts/monitor.sh
+bash install.sh --heartbeat-url https://status.example.org/ping/<token>
+```
+
+The script installs it as `/usr/local/sbin/achatroom-monitor` with a systemd timer,
+`achatroom-monitor.timer`, runs it once and prints the result. If the run changes nothing
+else, the relay keeps running and its open rooms stay. `achatroom-monitor --check` prints
+what it would report without sending it; `journalctl -u achatroom-monitor` shows each run;
+`--no-heartbeat` removes it.
+
+For the outside view, point an uptime check at `https://<host name>/v1` expecting HTTP 426
+(a plain GET to a WebSocket endpoint) with `WebSocket` in the body.
+
 ### Push notifications
 
 Push needs an APNs key (`.p8`) from the Apple Developer portal, its key ID, the team

@@ -25,7 +25,7 @@ points the app at a relay you run yourself is planned.
 | `internal/server/` | WebSocket handling: HELLO, timeouts, per-socket send queues |
 | `internal/push/` | Content-free APNs alerts with token authentication |
 | `internal/e2e/` | Whole rooms over real sockets, both phones played by the Go reference |
-| `scripts/` | `install.sh`: sets up a fresh server and runs, reconfigures or upgrades the relay on it |
+| `scripts/` | `install.sh`: sets up a fresh server and runs, reconfigures or upgrades the relay on it. `monitor.sh`: checks the server every 5 minutes and reports to a heartbeat monitor |
 | `docs/` | `design.md`: what the relay holds, its limits and how it behaves. `deploy.md`: running it |
 
 ## Test vectors

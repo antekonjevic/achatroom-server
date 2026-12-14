@@ -5,6 +5,18 @@ is printed in the release run; `docs/deploy.md` explains how to rebuild one and 
 The protocol version (section 7 of `spec/protocol.md`, HELLO) is separate from the relay
 version and is 1 throughout.
 
+## v1.0.1
+
+Monitoring, with no change to the relay itself:
+
+- `scripts/monitor.sh` checks the server every 5 minutes and reports to a heartbeat
+  monitor: the container and `/health`, a recent counter line, connections and held
+  ciphertext under 80 % of their limits, pushes not mostly failing and none dropped, disks
+  under 80 %, no reboot pending for more than 26 hours. A failure is one line built from
+  aggregate counters.
+- `install.sh --heartbeat-url URL` installs it with a systemd timer; `--no-heartbeat`
+  removes it. A run that changes nothing else leaves the running relay alone.
+
 ## v1.0.0
 
 The first release the published app is built against. Protocol version 1 is final; the

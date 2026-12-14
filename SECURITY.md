@@ -35,8 +35,11 @@ channel above.
 ## Scope
 
 In scope: the ACR1 protocol (`spec/`), the relay, `scripts/install.sh`, and the relay that
-the project itself operates. Problems in the iPhone app are in scope too and can be
-reported the same way, although its source is not in this repository.
+the project itself operates. So are the report service, the moderation tools and the
+ban-list format ([achatroom-safety](https://github.com/antekonjevic/achatroom-safety)),
+and the report service the project operates; report them here too. Problems in the
+iPhone app are in scope as well and can be reported the same way, although its source is
+not in this repository.
 
 Out of scope: denial of service by volume, attacks requiring a jailbroken or already
 compromised phone, the other room participant copying what they see, social engineering,
