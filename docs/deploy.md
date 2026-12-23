@@ -8,8 +8,9 @@ after "Install" explain what it does, for anyone who wants to check it or do it 
 
 ## Before you start
 
-- **A server.** One small EU VPS (2 vCPU, 4 GB RAM) is enough at launch. It must be
-  x86-64, because the release image is built for that only, and run Debian or Ubuntu.
+- **A server.** One small EU VPS is enough at launch; the script sizes the relay for a
+  server with 1 GB of RAM ("Memory" below). It must be x86-64, because the release
+  image is built for that only, and run Debian or Ubuntu.
 - **A DNS record.** An A record for the relay's host name that points at the server
   (and an AAAA record if you want IPv6). Create it first: the script refuses to start
   the relay while the name resolves anywhere else, so that Let's Encrypt is never
@@ -35,9 +36,9 @@ bash install.sh --domain relay.example.org --version vX.Y.Z
 The script, in order:
 
 1. checks that the host name resolves to this server, and changes nothing if it does not;
-2. turns swap and core dumps off, and turns automatic security updates on, with a
-   reboot at 04:00 server time when an update needs one (`--reboot-time`,
-   `--no-auto-reboot`);
+2. turns swap and core dumps off, makes room in the kernel's connection table ("The
+   connection table" below), and turns automatic security updates on, with a reboot at
+   04:00 server time when an update needs one (`--reboot-time`, `--no-auto-reboot`);
 3. installs Docker from Docker's package repository, if it is missing;
 4. resolves the release tag to its image digest, prints it, and pins it: compare it
    with the digest in the release's summary;
@@ -68,6 +69,7 @@ and raises the alarm when the pings stop. It checks:
 - connections under 80 % of `RELAY_MAX_CONNECTIONS` and held ciphertext under 80 % of
   256 MB;
 - over 15 minutes, pushes not mostly failing and none dropped;
+- the kernel's connection table under 80 % of its size;
 - disks under 80 %, and no security update waiting more than 26 hours for its reboot.
 
 The reason it sends is built from the aggregate counters and the host's state, never an
@@ -86,6 +88,60 @@ what it would report without sending it; `journalctl -u achatroom-monitor` shows
 
 For the outside view, point an uptime check at `https://<host name>/v1` expecting HTTP 426
 (a plain GET to a WebSocket endpoint) with `WebSocket` in the body.
+
+### The connection table
+
+The kernel tracks every connection that reaches a port Docker publishes, and drops new
+ones while its table is full. The relay sees none of this: it stays healthy, `/health`
+answers `ok`, and nobody can connect. The kernel sizes the table by the server's memory,
+7,680 connections on 1 GB, and a closed connection keeps its place for 120 seconds, so
+about 64 short connections a second are enough to fill it.
+
+The script sets the table to 65,536 connections, which uses about 16 MB when full, and
+lets a closed connection leave after 30 seconds. It also has the connection-tracking
+module loaded at boot, before the settings are applied; otherwise a restart can skip
+them. To check, also after a reboot:
+
+```sh
+sysctl net.netfilter.nf_conntrack_max      # 65536
+journalctl -k | grep 'table full'          # each time the kernel dropped connections
+```
+
+To undo it, delete `/etc/modules-load.d/achatroom-conntrack.conf` and
+`/etc/sysctl.d/99-achatroom-conntrack.conf`, then reboot.
+
+It now takes about 2,200 new connections a second to fill the table, where 64 did. It
+is not a limit per address: that would have to sit in Docker's `DOCKER-USER` chain,
+because `ufw` rules do not cover ports that Docker publishes.
+
+### Memory
+
+The script limits the container to 512 MB, with no swap. That suits a server with 1 GB:
+the relay can never take the memory the host itself needs. A container that reaches its
+limit is killed and starts again empty, which ends every room, so the script also sets
+Go's own limit (`GOMEMLIMIT`) to 448 MB: the relay then gives memory back before the
+container's limit is reached.
+
+What fills the relay's memory is sockets and held messages: about 90 KB a socket, and
+held messages stop at 256 MB. Measured under this limit, each while 100 more
+connections a second came and went for three minutes:
+
+| Load | Memory used | Result |
+|---|---|---|
+| 200 sockets, 12 MB held | 62 MB | fine |
+| 5,000 sockets (`RELAY_MAX_CONNECTIONS`), nothing held | 449 MB | fine |
+| 2,000 sockets, held messages at their 256 MB limit | 471 MB | fine |
+| 5,000 sockets and 256 MB held together | over 512 MB | killed at about 3,400 sockets and 220 MB held |
+
+The figures include about 20 MB that the kernel holds for 5,000 sockets. It holds more
+while data arrives faster than the relay reads it, and that counts against the same
+limit.
+
+Both limits reached together need about 700 MB. To carry that, use a server with 2 GB
+or more and start the container by hand ("By hand") with `--memory 1g --memory-swap 1g`
+and `GOMEMLIMIT=896MiB`: measured the same way, both limits together then use 863 MB.
+On a smaller server, a lower `RELAY_MAX_CONNECTIONS` does it: the table shows that
+2,000 sockets fit with every inbox full.
 
 ### Push notifications
 
@@ -129,6 +185,12 @@ swapoff -a && sed -i '/\sswap\s/d' /etc/fstab
 # which otherwise resets core_pattern.)
 printf 'kernel.core_pattern=|/bin/false\nfs.suid_dumpable=0\n' > /etc/sysctl.d/99-no-core.conf && sysctl --system
 printf '*    hard core 0\nroot hard core 0\n' > /etc/security/limits.d/99-no-core.conf
+
+# Room in the kernel's connection table ("The connection table" above). The first file
+# loads the module at boot, before the settings in the second are applied.
+echo nf_conntrack > /etc/modules-load.d/achatroom-conntrack.conf
+printf 'net.netfilter.nf_conntrack_buckets=65536\nnet.netfilter.nf_conntrack_max=65536\nnet.netfilter.nf_conntrack_tcp_timeout_time_wait=30\n' > /etc/sysctl.d/99-achatroom-conntrack.conf
+modprobe nf_conntrack && sysctl -p /etc/sysctl.d/99-achatroom-conntrack.conf
 ```
 
 And the container it starts, as one command. Use the digest from the release, never a
@@ -142,7 +204,7 @@ install -m 0400 -o 65532 -g 65532 AuthKey.p8 /etc/achatroom/secrets/apns.p8
 docker volume create achatroom-certs
 docker run -d --name relay --restart unless-stopped \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
-  --memory 2g --memory-swap 2g \
+  --memory 512m --memory-swap 512m \
   --ulimit core=0 \
   --sysctl net.ipv4.ip_unprivileged_port_start=443 \
   --log-driver local --log-opt max-size=10m \
@@ -152,18 +214,20 @@ docker run -d --name relay --restart unless-stopped \
   -e RELAY_DOMAIN=relay.example.org \
   -e RELAY_ACME_EMAIL=ops@example.org \
   -e RELAY_HEALTH_LISTEN=:8081 \
+  -e GOMEMLIMIT=448MiB \
   -e APNS_KEY_FILE=/run/secrets/apns.p8 \
   -e APNS_KEY_ID=… -e APNS_TEAM_ID=… -e APNS_TOPIC=… \
   ghcr.io/antekonjevic/achatroom-relay@sha256:…
 ```
 
 - `--memory-swap` equal to `--memory` gives the container no swap even if the host has some.
+  `GOMEMLIMIT` goes about an eighth below `--memory`; "Memory" above says what fits.
 - `RELAY_HEALTH_LISTEN=:8081` listens inside the container; `-p 127.0.0.1:8081:8081`
   makes it reachable only from the host.
 - Leave out all four `APNS_*` settings to run without push.
 - `RELAY_MAX_CONNECTIONS` (default 5,000) is the number of sockets served at once; more
-  are refused with HTTP 503 until one closes. Raise it with the machine: a socket costs
-  the relay well under 100 KB.
+  are refused with HTTP 503 until one closes. Raise it with the machine and its memory
+  limit: a socket costs the relay about 90 KB.
 - `achatroom-certs` holds the relay's own TLS certificate and nothing about users.
 
 ## Check that the image is the published source

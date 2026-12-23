@@ -95,6 +95,14 @@ address. The caps that hold for everyone together do: connections, held DATA, no
 push registrations and ended Meets. Each turns a flood into refused frames or a dropped
 registration instead of a crash that would end every room.
 
+One limit belongs to the host. The kernel tracks every connection that reaches the
+published port and drops new ones while its table is full; the relay sees nothing of it
+and stays healthy while nobody can reach it. Sized by the kernel, the table of a 1 GB
+server holds 7,680 connections and keeps a closed one for 120 seconds, so about 64 short
+connections a second fill it. `scripts/install.sh` sets it to 65,536 connections and 30
+seconds, and the monitor reports when it passes 80 %. That raises the size of the flood
+it takes; it is still not a limit per address.
+
 ## 5. Behaviour
 
 - HELLO must be the first frame; an unknown version gets ERROR 1 and the socket closes. A
@@ -182,8 +190,8 @@ Push is optional, for the relay's operator and for each user.
 - Never logged: IP addresses, tokens, `R` values, push tokens, per-connection timestamps,
   user agents.
 - Monitoring is `scripts/monitor.sh`, run every 5 minutes on the host: it checks
-  `/health`, the container, the latest counter line against the limits, the disks and a
-  pending reboot, and reports to a heartbeat monitor, which raises the alarm when the
+  `/health`, the container, the latest counter line against the limits, the kernel's
+  connection table, the disks and a pending reboot, and reports to a heartbeat monitor, which raises the alarm when the
   reports stop or fail. A failure report is one line built from aggregate counters. An
   outside uptime check of `wss://<host>/v1` (a plain GET answers 426) completes it. No
   APM or tracing agents.
@@ -200,6 +208,9 @@ behind them:
   differ, and anyone can rebuild a release and compare its digest with the published one.
 - The container runs as an unprivileged user with a read-only file system and every
   capability dropped. The only thing it writes is its own TLS certificate.
+- The container has a memory limit and no swap, so the relay cannot take the memory the
+  host needs. A relay killed at that limit starts again empty, which ends every room;
+  `docs/deploy.md`, "Memory", says what the limit carries.
 - Only port 443 is open to the world. No proxy, load balancer or CDN stands in front,
   because it would see client addresses.
 - A restart ends every open room, so upgrades happen at quiet hours and protocol changes

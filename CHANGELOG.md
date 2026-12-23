@@ -5,6 +5,24 @@ is printed in the release run; `docs/deploy.md` explains how to rebuild one and 
 The protocol version (section 7 of `spec/protocol.md`, HELLO) is separate from the relay
 version and is 1 throughout.
 
+## v1.0.2
+
+A flood of short connections no longer takes the relay offline. The relay's code and
+the wire are unchanged:
+
+- `scripts/install.sh` sets the kernel's connection table to 65,536 connections and
+  lets a closed connection leave it after 30 seconds. The kernel sizes the table by the
+  server's memory, 7,680 connections on 1 GB, and keeps a closed connection for 120
+  seconds, so about 64 new connections a second filled it; the kernel then dropped
+  every new connection while the relay stayed healthy behind it. The connection-tracking
+  module is loaded at boot, so the settings hold after a restart.
+- `scripts/monitor.sh` reports when the table is 80 % full.
+- The container's memory limit is 512 MB (was 2 GB, more than a small server has), and
+  `GOMEMLIMIT` is 448 MB, so that the relay gives memory back before the container
+  reaches its limit. `docs/deploy.md`, "Memory", has what was measured under it.
+
+Run `install.sh --version v1.0.2` to apply it; open rooms end.
+
 ## v1.0.1
 
 Monitoring, with no change to the relay itself:

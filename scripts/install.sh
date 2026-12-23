@@ -6,11 +6,11 @@
 #
 #   install.sh --domain relay.example.org --version v1.2.3
 #
-# It prepares the host (no swap, no core dumps, automatic security updates), installs
-# Docker if it is missing, pins the release image by digest, writes the configuration
-# to /etc/achatroom and starts the relay. It refuses to start the relay while DNS does
-# not point at this server, so that Let's Encrypt is never asked for a certificate it
-# cannot issue.
+# It prepares the host (no swap, no core dumps, a larger connection table, automatic
+# security updates), installs Docker if it is missing, pins the release image by digest,
+# writes the configuration to /etc/achatroom and starts the relay. It refuses to start
+# the relay while DNS does not point at this server, so that Let's Encrypt is never
+# asked for a certificate it cannot issue.
 
 set -euo pipefail
 
@@ -311,6 +311,31 @@ EOF
 root hard core 0
 EOF
 
+	say "Making room in the kernel's connection table"
+	# The kernel tracks every connection that reaches a port Docker publishes, and drops
+	# new ones while its table is full. It sizes the table by the server's memory: 7,680
+	# connections on 1 GB. A closed connection keeps its place for 120 seconds, so 64
+	# short connections a second fill that table and nobody reaches the relay, however
+	# healthy it is.
+	install -d -m 0755 /etc/modules-load.d
+	cat >/etc/modules-load.d/achatroom-conntrack.conf <<'EOF'
+# Written by the A Chat Room relay's install.sh: connection tracking is loaded at boot
+# before /etc/sysctl.d/99-achatroom-conntrack.conf is applied. Without this, those
+# settings can be skipped, because they do not exist until the module is loaded.
+nf_conntrack
+EOF
+	cat >/etc/sysctl.d/99-achatroom-conntrack.conf <<'EOF'
+# Written by the A Chat Room relay's install.sh: room for 65,536 tracked connections
+# (about 16 MB when full), and a closed connection leaves after 30 seconds, not 120.
+net.netfilter.nf_conntrack_buckets=65536
+net.netfilter.nf_conntrack_max=65536
+net.netfilter.nf_conntrack_tcp_timeout_time_wait=30
+EOF
+	modprobe nf_conntrack >>"$LOG" 2>&1 ||
+		die "could not load the kernel's connection tracking (modprobe nf_conntrack); see $LOG"
+	sysctl -q -p /etc/sysctl.d/99-achatroom-conntrack.conf
+	note "65,536 connections, and a closed one leaves after 30 seconds"
+
 	say "Turning automatic security updates on"
 	cat >/etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
@@ -441,8 +466,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 2g
-    memswap_limit: 2g # equal to mem_limit: the container gets no swap
+    mem_limit: 512m # for a server with 1 GB; docs/deploy.md, "Memory"
+    memswap_limit: 512m # equal to mem_limit: the container gets no swap
     ulimits:
       core: 0
     sysctls:
@@ -461,6 +486,9 @@ services:
       RELAY_DOMAIN: ${RELAY_DOMAIN:?}
       RELAY_ACME_EMAIL: ${RELAY_ACME_EMAIL:-}
       RELAY_HEALTH_LISTEN: ":8081"
+      # Go's own memory limit, below mem_limit: the relay gives memory back before the
+      # container reaches its limit, where it would be killed.
+      GOMEMLIMIT: 448MiB
       APNS_KEY_FILE: ${APNS_KEY_FILE:-}
       APNS_KEY_ID: ${APNS_KEY_ID:-}
       APNS_TEAM_ID: ${APNS_TEAM_ID:-}

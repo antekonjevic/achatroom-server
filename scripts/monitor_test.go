@@ -68,6 +68,8 @@ esac
 	f.write("logs", "")
 	f.write("env", "RELAY_DOMAIN=relay.example.org\nHEARTBEAT_URL="+monitor.URL+"/ping/TOKEN123\n")
 	must(t, os.Mkdir(filepath.Join(f.dir, "disk"), 0o755))
+	f.write("conntrack_count", "12\n")
+	f.write("conntrack_max", "65536\n")
 
 	f.env = append(os.Environ(),
 		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
@@ -77,6 +79,9 @@ esac
 		"MONITOR_DISK_PATHS="+filepath.Join(f.dir, "disk"),
 		"MONITOR_DISK_LIMIT=100",
 		"MONITOR_REBOOT_FILE="+filepath.Join(f.dir, "reboot-required"),
+		// Stand-ins for the kernel's files, so that no test reads this machine's own.
+		"MONITOR_CONNTRACK_COUNT="+filepath.Join(f.dir, "conntrack_count"),
+		"MONITOR_CONNTRACK_MAX="+filepath.Join(f.dir, "conntrack_max"),
 	)
 	return f
 }
@@ -211,6 +216,39 @@ func TestThresholds(t *testing.T) {
 				f.write("env", string(old)+tc.env)
 			}
 			f.logs(tc.lines...)
+			out, _ := f.run("--check")
+			if tc.want == "" && out != "relay: ok" {
+				t.Errorf("got %q, want ok", out)
+			}
+			if tc.want != "" && !strings.Contains(out, tc.want) {
+				t.Errorf("got %q, want it to contain %q", out, tc.want)
+			}
+		})
+	}
+}
+
+func TestConnectionTable(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		count, max string // "" = the file is missing
+		want       string // "" = ok
+	}{
+		{"just below 80 %", "6143", "7680", ""},
+		{"exactly 80 %", "6144", "7680", "connection table at 80 % of 7680"},
+		{"full", "65536", "65536", "connection table at 100 % of 65536"},
+		{"a host that tracks no connections", "", "", ""},
+		{"only one of the two files", "6144", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.logs(quiet)
+			for name, content := range map[string]string{"conntrack_count": tc.count, "conntrack_max": tc.max} {
+				if content == "" {
+					must(t, os.Remove(filepath.Join(f.dir, name)))
+				} else {
+					f.write(name, content+"\n")
+				}
+			}
 			out, _ := f.run("--check")
 			if tc.want == "" && out != "relay: ok" {
 				t.Errorf("got %q, want ok", out)

@@ -18,6 +18,8 @@
 #   - open connections are under 80 % of RELAY_MAX_CONNECTIONS (default 5,000);
 #   - held ciphertext is under 80 % of the relay's 256 MB limit;
 #   - pushes are not mostly failing, and none were dropped, in the last 15 minutes;
+#   - the kernel's connection table is under 80 % full (when it is full, new
+#     connections are dropped before they reach the relay);
 #   - each disk is under 80 % full;
 #   - no security update has been waiting more than 26 hours for its reboot.
 
@@ -28,6 +30,9 @@ CONTAINER=${MONITOR_CONTAINER:-relay}
 HEALTH_URL=${MONITOR_HEALTH_URL:-http://127.0.0.1:8081/health}
 DISK_PATHS=${MONITOR_DISK_PATHS:-/ /var/lib/docker}
 DISK_LIMIT=${MONITOR_DISK_LIMIT:-80}          # percent
+CONNTRACK_COUNT=${MONITOR_CONNTRACK_COUNT:-/proc/sys/net/netfilter/nf_conntrack_count}
+CONNTRACK_MAX=${MONITOR_CONNTRACK_MAX:-/proc/sys/net/netfilter/nf_conntrack_max}
+CONNTRACK_LIMIT=${MONITOR_CONNTRACK_LIMIT:-80} # percent
 REBOOT_FILE=${MONITOR_REBOOT_FILE:-/var/run/reboot-required}
 REBOOT_HOURS=${MONITOR_REBOOT_HOURS:-26}
 HELD_LIMIT=$((256 * 1024 * 1024))             # the relay's limit on held ciphertext
@@ -110,6 +115,20 @@ delta() {
 	if [ "$b" -ge "$a" ]; then echo $((b - a)); else echo "$b"; fi
 }
 
+# The kernel's table of tracked connections. While it is full the kernel drops new
+# connections before they reach the relay, which stays healthy and sees nothing of it.
+# A host that tracks no connections has no such files and nothing to check.
+check_conntrack() {
+	[ -r "$CONNTRACK_COUNT" ] && [ -r "$CONNTRACK_MAX" ] || return 0
+	local count max
+	count=$(<"$CONNTRACK_COUNT")
+	max=$(<"$CONNTRACK_MAX")
+	case "$count" in "" | *[!0-9]*) return 0 ;; esac
+	case "$max" in "" | 0 | *[!0-9]*) return 0 ;; esac
+	[ $((count * 100)) -lt $((max * CONNTRACK_LIMIT)) ] ||
+		fail "connection table at $((count * 100 / max)) % of $max"
+}
+
 check_disks() {
 	local path line use mount seen=" "
 	for path in $DISK_PATHS; do
@@ -154,6 +173,7 @@ main() {
 	check_health
 	check_counters
 	check_pushes
+	check_conntrack
 	check_disks
 	check_reboot
 
