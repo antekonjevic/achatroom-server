@@ -6,11 +6,11 @@
 #
 #   install.sh --domain relay.example.org --version v1.2.3
 #
-# It prepares the host (no swap, no core dumps, a larger connection table, automatic
-# security updates), installs Docker if it is missing, pins the release image by digest,
-# writes the configuration to /etc/achatroom and starts the relay. It refuses to start
-# the relay while DNS does not point at this server, so that Let's Encrypt is never
-# asked for a certificate it cannot issue.
+# It prepares the host (no swap, no core dumps, a larger connection table, SSH with
+# keys only, automatic security updates), installs Docker if it is missing, pins the
+# release image by digest, writes the configuration to /etc/achatroom and starts the
+# relay. It refuses to start the relay while DNS does not point at this server, so that
+# Let's Encrypt is never asked for a certificate it cannot issue.
 
 set -euo pipefail
 
@@ -24,6 +24,7 @@ MONITOR_BIN=/usr/local/sbin/achatroom-monitor
 MONITOR_UNIT=/etc/systemd/system/achatroom-monitor
 LOG=/var/log/achatroom-install.log # what the package manager printed; nothing else
 DEFAULT_IMAGE_REPO=ghcr.io/antekonjevic/achatroom-relay
+MAX_CONNECTIONS=2000 # what fits in the container's mem_limit with every inbox full
 
 usage() {
 	cat <<'EOF'
@@ -358,6 +359,57 @@ EOF
 	fi
 }
 
+# Prints the accounts that can log in over SSH with a password and have no key there.
+password_only_accounts() {
+	local user hash home root_login
+	root_login=$(sshd -T 2>/dev/null | awk '$1 == "permitrootlogin" { print $2 }')
+	while IFS=: read -r user hash _; do
+		case "$hash" in "" | '!'* | '*'*) continue ;; esac # no password to log in with
+		[ "$user" != root ] || [ "$root_login" = yes ] || continue
+		home=$(getent passwd "$user" | cut -d: -f6)
+		grep -Eqs '^[^#[:space:]]' "$home/.ssh/authorized_keys" || printf '%s\n' "$user"
+	done </etc/shadow
+}
+
+close_ssh_passwords() {
+	say "Turning SSH password logins off"
+	local conf=/etc/ssh/sshd_config.d/10-achatroom-no-passwords.conf old="" accounts now
+	if ! command -v sshd >/dev/null 2>&1; then
+		note "no SSH server here"
+		return
+	fi
+	# sshd refuses to check its settings without this folder, which is missing until the
+	# first connection where systemd starts sshd on demand.
+	install -d -m 0755 /run/sshd
+	accounts=$(password_only_accounts | tr '\n' ' ')
+	if [ -n "$accounts" ]; then
+		note "left as it is: without a password, these accounts could not log in: $accounts"
+		note "give them an SSH key (ssh-copy-id), then run this again"
+		return
+	fi
+	# 10-: sshd keeps the first value it reads, and cloud images set theirs in 50-.
+	install -d -m 0755 "${conf%/*}"
+	[ ! -f "$conf" ] || old=$(<"$conf")
+	cat >"$conf" <<'EOF'
+# Written by the A Chat Room relay's install.sh: SSH takes keys only.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+EOF
+	chmod 0644 "$conf"
+	if ! sshd -t >>"$LOG" 2>&1; then
+		if [ -n "$old" ]; then printf '%s\n' "$old" >"$conf"; else rm -f "$conf"; fi
+		note "left as it is: sshd does not accept the change; see $LOG"
+		return
+	fi
+	systemctl try-reload-or-restart ssh >>"$LOG" 2>&1 || true
+	now=$(sshd -T 2>/dev/null || true)
+	if grep -qx 'passwordauthentication no' <<<"$now" && grep -qx 'kbdinteractiveauthentication no' <<<"$now"; then
+		note "keys only; sessions that are open stay open"
+	else
+		note "still on, at least in part: a setting in /etc/ssh/sshd_config comes before" "$conf"
+	fi
+}
+
 install_docker() {
 	if docker compose version >/dev/null 2>&1; then
 		say "Docker is installed ($(docker --version | sed 's/,.*//'))"
@@ -442,6 +494,7 @@ RELAY_IMAGE_REPO=$IMAGE_REPO
 RELAY_VERSION=$VERSION
 RELAY_DOMAIN=$DOMAIN
 RELAY_ACME_EMAIL=$EMAIL
+RELAY_MAX_CONNECTIONS=$MAX_CONNECTIONS
 APNS_KEY_FILE=$key_file_setting
 APNS_KEY_ID=$APNS_KEY_ID
 APNS_TEAM_ID=$APNS_TEAM_ID
@@ -486,6 +539,8 @@ services:
       RELAY_DOMAIN: ${RELAY_DOMAIN:?}
       RELAY_ACME_EMAIL: ${RELAY_ACME_EMAIL:-}
       RELAY_HEALTH_LISTEN: ":8081"
+      # More are refused until one closes; docs/deploy.md, "Memory".
+      RELAY_MAX_CONNECTIONS: ${RELAY_MAX_CONNECTIONS:?}
       # Go's own memory limit, below mem_limit: the relay gives memory back before the
       # container reaches its limit, where it would be killed.
       GOMEMLIMIT: 448MiB
@@ -633,6 +688,7 @@ main() {
 	check_dns
 	install_packages
 	harden_host
+	close_ssh_passwords
 	install_docker
 	pin_image
 	write_config

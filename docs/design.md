@@ -69,7 +69,7 @@ Nothing here survives a restart: stopping the process ends every room.
 | DATA seq | from 1; only the member's next seq (last stored + 1) is accepted | seq 0: ERROR 6, close connection; a repeat: STORED (last), dropped; a gap: ERROR 5 with `R` |
 | APNs device token | up to 100 bytes | ERROR 6, close connection |
 | HELLO | first frame, within 10 s, version 1 | ERROR 6 or ERROR 1, close connection |
-| Connections served at once | 5,000 (`RELAY_MAX_CONNECTIONS`) | HTTP 503 before the WebSocket upgrade |
+| Connections served at once | 5,000 (`RELAY_MAX_CONNECTIONS`; `scripts/install.sh` sets 2,000) | HTTP 503 before the WebSocket upgrade |
 | Open rooms per connection | 50 | ERROR 4 |
 | DATA per connection | 20 per second | ERROR 4, frame dropped (ciphertext zeroed), connection stays open |
 | RECEIVED per connection | 20 per second | ERROR 4 with `R`, frame dropped |

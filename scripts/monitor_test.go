@@ -185,6 +185,7 @@ func TestThresholds(t *testing.T) {
 		want  string // "" = ok
 	}{
 		{"connections near the cap", "", []string{"connections=4100 rooms=1 held_bytes=0 bytes_forwarded=0"}, "connections at 82 % of 5000"},
+		{"near the installer's cap", "RELAY_MAX_CONNECTIONS=2000\n", []string{"connections=1600 rooms=1 held_bytes=0 bytes_forwarded=0"}, "connections at 80 % of 2000"},
 		{"a raised cap", "RELAY_MAX_CONNECTIONS=10000\n", []string{"connections=4100 rooms=1 held_bytes=0 bytes_forwarded=0"}, ""},
 		{"held ciphertext near the limit", "", []string{"connections=1 rooms=1 held_bytes=230000000 bytes_forwarded=0"}, "held ciphertext at 85 % of 256 MB"},
 		{"push off", "", []string{"connections=1 rooms=0 held_bytes=0 bytes_forwarded=0"}, ""},

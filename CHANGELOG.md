@@ -5,6 +5,18 @@ is printed in the release run; `docs/deploy.md` explains how to rebuild one and 
 The protocol version (section 7 of `spec/protocol.md`, HELLO) is separate from the relay
 version and is 1 throughout.
 
+## v1.0.3
+
+Safer defaults in `scripts/install.sh`. The relay's code and the wire are unchanged:
+
+- The relay serves 2,000 sockets at once (was 5,000), which fits in the container's 512 MB
+  with every inbox full; 5,000 did not. More are refused with HTTP 503 until one closes.
+  The monitor reports at 80 % of the new number.
+- SSH password logins are turned off, so that only keys are accepted. Nothing changes if an
+  account has a password and no key; the script names it instead.
+
+Run `install.sh --version v1.0.3` to apply it; open rooms end.
+
 ## v1.0.2
 
 A flood of short connections no longer takes the relay offline. The relay's code and

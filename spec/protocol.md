@@ -198,7 +198,7 @@ keeps it open. A phone that cannot keep up with its frames is disconnected.
 | DATA ciphertext | at least 16 bytes | ERROR 6, socket closes |
 | `seq` in DATA, DATA_IN, RECEIVED, STORED | at least 1 | ERROR 6, socket closes |
 | APNs device token | up to 100 bytes | ERROR 6, socket closes |
-| Sockets served at once | 5,000 (the operator may raise it) | the WebSocket upgrade is refused with HTTP 503; the phone retries with its usual backoff |
+| Sockets served at once | 5,000 (the operator may set another number) | the WebSocket upgrade is refused with HTTP 503; the phone retries with its usual backoff |
 | Rooms per socket | 50 | ERROR 4 |
 | DATA held for one member until it confirms them | 500 frames or 2 MB | ERROR 5 to the sender |
 | DATA held for every member together | 256 MB | ERROR 5 to the sender |

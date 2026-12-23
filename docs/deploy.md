@@ -37,8 +37,9 @@ The script, in order:
 
 1. checks that the host name resolves to this server, and changes nothing if it does not;
 2. turns swap and core dumps off, makes room in the kernel's connection table ("The
-   connection table" below), and turns automatic security updates on, with a reboot at
-   04:00 server time when an update needs one (`--reboot-time`, `--no-auto-reboot`);
+   connection table" below), turns automatic security updates on, with a reboot at
+   04:00 server time when an update needs one (`--reboot-time`, `--no-auto-reboot`), and
+   turns SSH password logins off ("SSH logins" below);
 3. installs Docker from Docker's package repository, if it is missing;
 4. resolves the release tag to its image digest, prints it, and pins it: compare it
    with the digest in the release's summary;
@@ -114,13 +115,22 @@ It now takes about 2,200 new connections a second to fill the table, where 64 di
 is not a limit per address: that would have to sit in Docker's `DOCKER-USER` chain,
 because `ufw` rules do not cover ports that Docker publishes.
 
+### SSH logins
+
+The script turns password logins over SSH off, so that only keys are accepted; sessions
+that are open stay open. If an account has a password and no key, it changes nothing and
+names the account, because that account could no longer log in. To allow passwords again,
+delete `/etc/ssh/sshd_config.d/10-achatroom-no-passwords.conf` and run
+`systemctl reload ssh`; the next run of the script turns them off again.
+
 ### Memory
 
 The script limits the container to 512 MB, with no swap. That suits a server with 1 GB:
 the relay can never take the memory the host itself needs. A container that reaches its
 limit is killed and starts again empty, which ends every room, so the script also sets
 Go's own limit (`GOMEMLIMIT`) to 448 MB: the relay then gives memory back before the
-container's limit is reached.
+container's limit is reached. It sets `RELAY_MAX_CONNECTIONS` to 2,000, the number of
+sockets that fits with every inbox full.
 
 What fills the relay's memory is sockets and held messages: about 90 KB a socket, and
 held messages stop at 256 MB. Measured under this limit, each while 100 more
@@ -129,19 +139,18 @@ connections a second came and went for three minutes:
 | Load | Memory used | Result |
 |---|---|---|
 | 200 sockets, 12 MB held | 62 MB | fine |
-| 5,000 sockets (`RELAY_MAX_CONNECTIONS`), nothing held | 449 MB | fine |
-| 2,000 sockets, held messages at their 256 MB limit | 471 MB | fine |
+| 5,000 sockets (the relay's own default), nothing held | 449 MB | fine |
+| 2,000 sockets (what the script sets), held messages at their 256 MB limit | 471 MB | fine |
 | 5,000 sockets and 256 MB held together | over 512 MB | killed at about 3,400 sockets and 220 MB held |
 
 The figures include about 20 MB that the kernel holds for 5,000 sockets. It holds more
 while data arrives faster than the relay reads it, and that counts against the same
 limit.
 
-Both limits reached together need about 700 MB. To carry that, use a server with 2 GB
-or more and start the container by hand ("By hand") with `--memory 1g --memory-swap 1g`
-and `GOMEMLIMIT=896MiB`: measured the same way, both limits together then use 863 MB.
-On a smaller server, a lower `RELAY_MAX_CONNECTIONS` does it: the table shows that
-2,000 sockets fit with every inbox full.
+To serve 5,000 sockets, use a server with 2 GB or more and start the container by hand
+("By hand") with `--memory 1g --memory-swap 1g`, `GOMEMLIMIT=896MiB` and
+`RELAY_MAX_CONNECTIONS=5000`: measured the same way, 5,000 sockets and 256 MB held
+together then use 863 MB.
 
 ### Push notifications
 
@@ -191,6 +200,10 @@ printf '*    hard core 0\nroot hard core 0\n' > /etc/security/limits.d/99-no-cor
 echo nf_conntrack > /etc/modules-load.d/achatroom-conntrack.conf
 printf 'net.netfilter.nf_conntrack_buckets=65536\nnet.netfilter.nf_conntrack_max=65536\nnet.netfilter.nf_conntrack_tcp_timeout_time_wait=30\n' > /etc/sysctl.d/99-achatroom-conntrack.conf
 modprobe nf_conntrack && sysctl -p /etc/sysctl.d/99-achatroom-conntrack.conf
+
+# SSH with keys only. First check that you can log in with a key.
+printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' > /etc/ssh/sshd_config.d/10-achatroom-no-passwords.conf
+sshd -t && systemctl reload ssh
 ```
 
 And the container it starts, as one command. Use the digest from the release, never a
@@ -215,6 +228,7 @@ docker run -d --name relay --restart unless-stopped \
   -e RELAY_ACME_EMAIL=ops@example.org \
   -e RELAY_HEALTH_LISTEN=:8081 \
   -e GOMEMLIMIT=448MiB \
+  -e RELAY_MAX_CONNECTIONS=2000 \
   -e APNS_KEY_FILE=/run/secrets/apns.p8 \
   -e APNS_KEY_ID=… -e APNS_TEAM_ID=… -e APNS_TOPIC=… \
   ghcr.io/antekonjevic/achatroom-relay@sha256:…
@@ -225,7 +239,7 @@ docker run -d --name relay --restart unless-stopped \
 - `RELAY_HEALTH_LISTEN=:8081` listens inside the container; `-p 127.0.0.1:8081:8081`
   makes it reachable only from the host.
 - Leave out all four `APNS_*` settings to run without push.
-- `RELAY_MAX_CONNECTIONS` (default 5,000) is the number of sockets served at once; more
+- `RELAY_MAX_CONNECTIONS` (5,000 if left out) is the number of sockets served at once; more
   are refused with HTTP 503 until one closes. Raise it with the machine and its memory
   limit: a socket costs the relay about 90 KB.
 - `achatroom-certs` holds the relay's own TLS certificate and nothing about users.

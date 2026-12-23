@@ -15,7 +15,8 @@
 # What it checks:
 #   - the relay's container is running and its local /health answers "ok";
 #   - the relay wrote its counter line in the last 3 minutes (it writes one a minute);
-#   - open connections are under 80 % of RELAY_MAX_CONNECTIONS (default 5,000);
+#   - open connections are under 80 % of RELAY_MAX_CONNECTIONS (install.sh sets 2,000;
+#     the relay's own default is 5,000);
 #   - held ciphertext is under 80 % of the relay's 256 MB limit;
 #   - pushes are not mostly failing, and none were dropped, in the last 15 minutes;
 #   - the kernel's connection table is under 80 % full (when it is full, new
